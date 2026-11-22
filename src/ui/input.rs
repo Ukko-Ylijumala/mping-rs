@@ -2,32 +2,36 @@
 // Licensed under the MIT License or the Apache License, Version 2.0.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+/*!
+The add target dialog: two text fields (addresses, exclusions), a "start
+paused" checkbox and Submit / Cancel buttons, on minitui's [Form] (which
+was generalized from this dialog among others). The form does the editing,
+the focus ring, the layout and the rendering; what stays here is what the
+keys *mean* for this dialog ([AddTargetDialog::on_key]) and the feedback
+shown below the fields: a validation error, "working", or the summary of
+the last submission ([format_add_summary]).
+*/
+
 use crate::{pinger::AddOutcome, strings::*};
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::KeyEvent;
 use miniutils::templater;
+use minitui::{Field, Focus, Form, FormAction};
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Layout, Rect},
+    layout::Rect,
     style::{Color, Style, Stylize},
     text::{Line, Span, Text},
-    widgets::*,
+    widgets::Widget,
 };
-use std::{net::IpAddr, rc::Rc, sync::LazyLock};
-use tui_input::{Input, backend::crossterm::EventHandler};
+use std::net::IpAddr;
 
 /// Per-section cap for the post-submit summary in the dialog feedback area.
 const SUMMARY_SECTION_CAP: usize = 12;
 
-/// Currently active field in the add target dialog.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) enum ActiveField {
-    #[default]
-    Addresses,
-    Exclusions,
-    Paused,
-    Submit,
-    Cancel,
-}
+// Field indices of the form, in focus order (the buttons follow them).
+const FIELD_ADDRS: usize = 0;
+const FIELD_EXCLS: usize = 1;
+const FIELD_PAUSED: usize = 2;
 
 #[derive(Debug, Clone)]
 pub(crate) enum DialogAction {
@@ -39,44 +43,40 @@ pub(crate) enum DialogAction {
 }
 
 /**
-What's currently showing in the dialog's feedback area below the input fields.
+The add target dialog: the form, and whether a submission is in flight.
 
-The dialog stays open across submissions; this enum drives what - if anything -
-is rendered between the field rows and the bottom of the dialog. The variants
-are mutually exclusive: a validation error replaces any earlier summary, a
-new submission replaces the prior error or summary, etc.
+The dialog stays open across submissions. Below the fields it shows, one at
+a time: a validation error (in place of the key hint, until the next edit),
+"working" while a submission is parsed / DNS-resolved off-thread, then its
+summary, which stays until the next submission replaces it.
 */
-#[derive(Debug, Default, Clone)]
-pub(crate) enum DialogFeedback {
-    #[default]
-    None,
-    /// Pre-submit validation error (e.g. empty addresses field).
-    Error(String),
-    /// A submission is currently being parsed / DNS-resolved off-thread.
-    Working,
-    /// Submission complete; rendered as styled multi-line text.
-    Summary(Text<'static>),
+#[derive(Debug, Clone)]
+pub(crate) struct AddTargetDialog {
+    form: Form,
+    /// A submission is being resolved; its task reports back via [Self::finish].
+    working: bool,
 }
 
-impl DialogFeedback {
-    /// Is a submission currently in flight? Used to block re-submits.
-    #[inline]
-    pub fn is_working(&self) -> bool {
-        matches!(self, Self::Working)
+impl Default for AddTargetDialog {
+    fn default() -> Self {
+        let form = Form::new(
+            INPUT_TITLE,
+            vec![
+                Field::text(INPUT_ADDRS, ""),
+                Field::text(INPUT_EXCLS, ""),
+                Field::checkbox(INPUT_PAUSED, false),
+            ],
+        )
+        .buttons(INPUT_SUBMIT, INPUT_CANCEL)
+        .hint(Line::from(INPUT_HINT).dark_gray());
+        Self {
+            form,
+            working: false,
+        }
     }
 }
 
-/// State for the add target dialog input overlay.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct AddTargetDialogState {
-    pub addrs: Input,          // Text input for addresses
-    pub excls: Input,          // Text input for exclusions
-    pub paused: bool,          // Checkbox for paused status
-    pub active: ActiveField,   // Currently active field
-    pub feedback: DialogFeedback, // Validation error / Working / Summary
-}
-
-impl AddTargetDialogState {
+impl AddTargetDialog {
     /**
     Prepare the state for (re)opening the dialog: start fresh, unless a
     submission is still in flight. Its task writes the summary back into
@@ -84,299 +84,81 @@ impl AddTargetDialogState {
     and let the first batch's summary show up as the second's result.
     */
     pub fn reopen(&mut self) {
-        if !self.feedback.is_working() {
+        if !self.working {
             *self = Self::default();
         }
     }
 
+    /// Is a submission currently in flight? Used to block re-submits.
+    #[inline]
+    pub fn is_working(&self) -> bool {
+        self.working
+    }
+
+    /**
+    Feed a key to the form and say what it means for the dialog.
+
+    The form reports Enter as a submit from wherever the focus is; here that
+    is narrowed down on purpose:
+    - on the Submit button it submits (unless a submission is in flight),
+    - on the checkbox it toggles it, as Space does,
+    - in a text field it does nothing: no submitting by accident mid-typing,
+      one has to move to Submit first.
+    */
     pub fn on_key(&mut self, key: KeyEvent) -> DialogAction {
-        match key.code {
-            KeyCode::Esc => return DialogAction::Cancel,
-            KeyCode::Tab => {
-                self.focus_next();
-                return DialogAction::Redraw;
-            }
-            KeyCode::BackTab => {
-                self.focus_prev();
-                return DialogAction::Redraw;
-            }
-
-            KeyCode::Enter => {
-                return match self.active {
-                    ActiveField::Submit => {
-                        // Block re-submit while a previous one is still resolving.
-                        if self.feedback.is_working() {
-                            DialogAction::None
-                        } else {
-                            DialogAction::Submit {
-                                addrs: self.addrs.value().to_string(),
-                                excls: self.excls.value().to_string(),
-                                paused: self.paused,
-                            }
-                        }
-                    }
-                    ActiveField::Cancel => DialogAction::Cancel,
-                    ActiveField::Paused => {
-                        self.paused = !self.paused;
-                        DialogAction::Redraw
-                    }
-                    // enter in a text field could be treated as submit or ignored
-                    ActiveField::Addresses | ActiveField::Exclusions => DialogAction::None,
-                };
-            }
-
-            KeyCode::Char(' ') => {
-                if matches!(self.active, ActiveField::Paused) {
-                    self.paused = !self.paused;
-                    return DialogAction::Redraw;
+        match self.form.handle_key(key) {
+            FormAction::Cancel => DialogAction::Cancel,
+            FormAction::Changed | FormAction::Handled => DialogAction::Redraw,
+            FormAction::Ignored => DialogAction::None,
+            FormAction::Submit => match self.form.focus() {
+                // Block re-submit while a previous one is still resolving.
+                Focus::Submit if self.working => DialogAction::None,
+                Focus::Submit => DialogAction::Submit {
+                    addrs: self.form.text(FIELD_ADDRS).to_string(),
+                    excls: self.form.text(FIELD_EXCLS).to_string(),
+                    paused: self.form.checked(FIELD_PAUSED),
+                },
+                Focus::Field(FIELD_PAUSED) => {
+                    let paused: bool = self.form.checked(FIELD_PAUSED);
+                    self.form.set_checked(FIELD_PAUSED, !paused);
+                    DialogAction::Redraw
                 }
-            }
-
-            _ => {}
+                _ => DialogAction::None,
+            },
         }
-
-        // Route editing keys to the active input
-        let input: Option<&mut Input> = match self.active {
-            ActiveField::Addresses => Some(&mut self.addrs),
-            ActiveField::Exclusions => Some(&mut self.excls),
-            _ => None,
-        };
-        // map crossterm KeyEvent -> tui-input editing ops (arrows, backspace, char insert...)
-        if let Some(input) = input
-            && input.handle_event(&Event::Key(key)).is_some()
-        {
-            return DialogAction::Redraw;
-        }
-
-        // no state change
-        DialogAction::None
     }
 
-    fn focus_next(&mut self) {
-        self.active = match self.active {
-            ActiveField::Addresses => ActiveField::Exclusions,
-            ActiveField::Exclusions => ActiveField::Paused,
-            ActiveField::Paused => ActiveField::Submit,
-            ActiveField::Submit => ActiveField::Cancel,
-            ActiveField::Cancel => ActiveField::Addresses,
-        };
+    /// A submission refused before anything was started: show why (until the
+    /// next edit) and put the focus back on the addresses.
+    pub fn refuse(&mut self, error: impl Into<String>) {
+        self.form.fail(FIELD_ADDRS, error);
     }
 
-    fn focus_prev(&mut self) {
-        self.active = match self.active {
-            ActiveField::Addresses => ActiveField::Cancel,
-            ActiveField::Exclusions => ActiveField::Addresses,
-            ActiveField::Paused => ActiveField::Exclusions,
-            ActiveField::Submit => ActiveField::Paused,
-            ActiveField::Cancel => ActiveField::Submit,
-        };
+    /**
+    A submission was handed off: mark the dialog as working, clear the text
+    fields so the next batch can be typed right away, and refocus the
+    addresses. The paused checkbox is intentionally left as it is.
+    */
+    pub fn submitted(&mut self) {
+        self.working = true;
+        self.form.editor_mut(FIELD_ADDRS).clear();
+        self.form.editor_mut(FIELD_EXCLS).clear();
+        self.form.set_focus(Focus::Field(FIELD_ADDRS));
+        let working = Line::from(INPUT_WORKING).style(Style::new().yellow().italic());
+        self.form.set_note(Some(Text::from(working)));
+    }
+
+    /// The submission in flight is done: show its summary, allow the next one.
+    pub fn finish(&mut self, summary: Text<'static>) {
+        self.working = false;
+        self.form.set_note(Some(summary));
     }
 }
 
-/* -------------------------------------------------------------------------- */
-
-// Static constraints
-static CON_FILL: Constraint = Constraint::Fill(1);
-static CON_LEN_1: Constraint = Constraint::Length(1);
-static CON_LEN_3: Constraint = Constraint::Length(3);
-static CON_LEN_10: Constraint = Constraint::Length(10);
-
-// Static styled components
-static NO_TRIM: Wrap = Wrap { trim: false };
-static BORDERS: Block = Block::bordered();
-static SUBMIT: LazyLock<Span> = LazyLock::new(|| Span::styled(INPUT_SUBMIT, Color::Green));
-static CANCEL: LazyLock<Span> = LazyLock::new(|| Span::styled(INPUT_CANCEL, Color::Red));
-static BLK_SUBMIT: LazyLock<Block> =
-    LazyLock::new(|| Block::bordered().border_type(BorderType::Rounded).green());
-static BLK_CANCEL: LazyLock<Block> =
-    LazyLock::new(|| Block::bordered().border_type(BorderType::Rounded).red());
-static LINE_PAUSED_ON: LazyLock<Line> =
-    LazyLock::new(|| Line::from(vec![Span::raw(CHECK_OK), Span::raw(INPUT_PAUSED)]));
-static LINE_PAUSED_OFF: LazyLock<Line> =
-    LazyLock::new(|| Line::from(vec![Span::raw(CHECK_EMPTY), Span::raw(INPUT_PAUSED)]));
-
-/// Layout for the add target input dialog.
-#[derive(Debug)]
-pub(crate) struct AddTgtDialog {
-    pub area: Rect,
-    addrs: Rect,
-    excls: Rect,
-    paused: Rect,
-    block: Block<'static>,
-    b_addrs: Block<'static>,
-    b_excls: Block<'static>,
-    btn_submit: Rect,
-    btn_cancel: Rect,
-    feedback: Rect,
-}
-
-impl AddTgtDialog {
-    fn calc_layout(area: Rect, block: &Block) -> (Rc<[Rect]>, Rc<[Rect]>) {
-        // split into rows: three fixed-height input rows then everything left
-        // over goes to the feedback area (errors or post-submit summary).
-        let rows = Layout::vertical([
-            CON_LEN_3, // addrs
-            CON_LEN_3, // excls
-            CON_LEN_3, // paused + buttons
-            CON_FILL,  // feedback (error / Working / Summary)
-        ])
-        .split(block.inner(area));
-
-        // split button row into parts
-        let btn_row = Layout::horizontal([
-            Constraint::Length(LINE_PAUSED_OFF.width() as u16 + 2), // paused checkbox
-            CON_FILL,                                               // spacer
-            CON_LEN_10,                                             // submit
-            CON_LEN_10,                                             // cancel
-        ])
-        .spacing(1)
-        .split(rows[2]);
-        (rows, btn_row)
-    }
-
-    /// Update the layout based on the given input area.
-    pub fn update(&mut self, area: Rect) {
-        let (rows, btn_row) = Self::calc_layout(area, &self.block);
-        self.area = area;
-        self.addrs = rows[0];
-        self.excls = rows[1];
-        self.paused = btn_row[0];
-        self.btn_submit = btn_row[2];
-        self.btn_cancel = btn_row[3];
-        self.feedback = rows[3];
-    }
-
-    /// Cursor placement: only when editing a text field.
-    pub fn cursor_position(&self, state: &AddTargetDialogState) -> Option<(u16, u16)> {
-        match state.active {
-            ActiveField::Addresses => {
-                let inner = self.b_addrs.inner(self.addrs);
-                Some(field_cursor_pos(&state.addrs, inner))
-            }
-            ActiveField::Exclusions => {
-                let inner = self.b_excls.inner(self.excls);
-                Some(field_cursor_pos(&state.excls, inner))
-            }
-            _ => None, /* not in an input field -> cursor stays hidden */
-        }
-    }
-}
-
-/// Usable width of a single-line input field (one column is reserved for the cursor).
-#[inline]
-fn field_width(inner: Rect) -> usize {
-    inner.width.saturating_sub(1) as usize
-}
-
-/// Cursor position for a (possibly horizontally scrolled) single-line input field.
-/// The input scrolls when the value is wider than the field, so the cursor is
-/// offset by the scroll amount and clamped to stay inside the field.
-#[inline]
-fn field_cursor_pos(input: &Input, inner: Rect) -> (u16, u16) {
-    let width: usize = field_width(inner);
-    let scroll: usize = input.visual_scroll(width);
-    let x: u16 = (input.visual_cursor().saturating_sub(scroll)).min(width) as u16;
-    (inner.x + x, inner.y) // single-line in a 1-row inner area
-}
-
-impl Default for AddTgtDialog {
-    fn default() -> Self {
-        Self {
-            area: Rect::default(),
-            block: Block::bordered()
-                .border_type(BorderType::QuadrantOutside)
-                .padding(Padding::proportional(1))
-                .title(INPUT_TITLE),
-            b_addrs: Block::bordered().title(INPUT_ADDRS),
-            b_excls: Block::bordered().title(INPUT_EXCLS),
-            addrs: Rect::default(),
-            excls: Rect::default(),
-            paused: Rect::default(),
-            btn_submit: Rect::default(),
-            btn_cancel: Rect::default(),
-            feedback: Rect::default(),
-        }
-    }
-}
-
-impl StatefulWidget for &AddTgtDialog {
-    type State = AddTargetDialogState;
-
-    #[rustfmt::skip]
-    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        Clear.render(area, buf);
-        (&self.block).render(area, buf);
-
-        // render blocks
-        if state.active == ActiveField::Addresses {
-            self.b_addrs.clone().border_type(BorderType::Double).render(self.addrs, buf);
-        } else {
-            (&self.b_addrs).render(self.addrs, buf);
-        }
-        if state.active == ActiveField::Exclusions {
-            self.b_excls.clone().border_type(BorderType::Double).render(self.excls, buf);
-        } else {
-            (&self.b_excls).render(self.excls, buf);
-        }
-        if state.active == ActiveField::Paused {
-            BORDERS.clone().border_type(BorderType::Double).render(self.paused, buf);
-        } else {
-            (&BORDERS).render(self.paused, buf);
-        };
-        (&*BLK_SUBMIT).render(self.btn_submit, buf);
-        (&*BLK_CANCEL).render(self.btn_cancel, buf);
-
-        // addresses/exclusions input: scroll horizontally (in sync with the
-        // cursor math in `field_cursor_pos`) instead of wrapping
-        let addrs_inner = self.b_addrs.inner(self.addrs);
-        let addrs_scroll = state.addrs.visual_scroll(field_width(addrs_inner)) as u16;
-        Paragraph::new(state.addrs.value()).scroll((0, addrs_scroll)).render(addrs_inner, buf);
-        let excls_inner = self.b_excls.inner(self.excls);
-        let excls_scroll = state.excls.visual_scroll(field_width(excls_inner)) as u16;
-        Paragraph::new(state.excls.value()).scroll((0, excls_scroll)).render(excls_inner, buf);
-
-        // checkbox area
-        if state.paused {
-            (&*LINE_PAUSED_ON).render(BORDERS.inner(self.paused), buf);
-        } else {
-            (&*LINE_PAUSED_OFF).render(BORDERS.inner(self.paused), buf);
-        };
-
-        // buttons
-        let submit_inner = BLK_SUBMIT.inner(self.btn_submit);
-        let cancel_inner = BLK_CANCEL.inner(self.btn_cancel);
-        if state.active == ActiveField::Submit {
-            SUBMIT.clone().reversed().render(submit_inner, buf)
-        } else {
-            (&*SUBMIT).render(submit_inner, buf)
-        };
-        if state.active == ActiveField::Cancel {
-            CANCEL.clone().reversed().render(cancel_inner, buf)
-        } else {
-            (&*CANCEL).render(cancel_inner, buf)
-        };
-
-        // feedback area: validation error / "Working..." / post-submit summary
-        match &state.feedback {
-            DialogFeedback::None => {}
-            DialogFeedback::Error(msg) => {
-                Paragraph::new(msg.as_str())
-                    .wrap(NO_TRIM)
-                    .style(Style::new().light_red().bold())
-                    .render(self.feedback, buf);
-            }
-            DialogFeedback::Working => {
-                Paragraph::new(INPUT_WORKING)
-                    .wrap(NO_TRIM)
-                    .style(Style::new().yellow().italic())
-                    .render(self.feedback, buf);
-            }
-            DialogFeedback::Summary(text) => {
-                Paragraph::new(text.clone())
-                    .wrap(NO_TRIM)
-                    .render(self.feedback, buf);
-            }
-        }
+/// The form, centered in `area` and sized to its fields and feedback.
+impl Widget for &AddTargetDialog {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        (&self.form).render(area, buf);
     }
 }
 
@@ -515,38 +297,106 @@ fn section_line(label: &'static str, entries: &[String], colour: Color) -> Line<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
+    use crossterm::event::{KeyCode, KeyModifiers};
 
-    fn submit_state() -> AddTargetDialogState {
-        AddTargetDialogState {
-            addrs: Input::new("10.0.0.1".into()),
-            active: ActiveField::Submit,
-            ..Default::default()
-        }
+    fn key(dialog: &mut AddTargetDialog, code: KeyCode) -> DialogAction {
+        dialog.on_key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn enter(state: &mut AddTargetDialogState) -> DialogAction {
-        state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    /// A dialog with an address typed in and the focus on `focus`.
+    fn dialog_at(focus: Focus) -> AddTargetDialog {
+        let mut dialog = AddTargetDialog::default();
+        dialog.form.editor_mut(FIELD_ADDRS).set_text("10.0.0.1");
+        dialog.form.set_focus(focus);
+        dialog
+    }
+
+    #[test]
+    fn enter_submits_only_from_the_submit_button() {
+        let mut dialog = dialog_at(Focus::Field(FIELD_ADDRS));
+        assert!(matches!(key(&mut dialog, KeyCode::Enter), DialogAction::None));
+        dialog.form.set_focus(Focus::Field(FIELD_PAUSED));
+        assert!(matches!(key(&mut dialog, KeyCode::Enter), DialogAction::Redraw));
+        assert!(dialog.form.checked(FIELD_PAUSED), "Enter toggles the checkbox");
+        dialog.form.set_focus(Focus::Submit);
+        match key(&mut dialog, KeyCode::Enter) {
+            DialogAction::Submit { addrs, excls, paused } => {
+                assert_eq!((addrs.as_str(), excls.as_str(), paused), ("10.0.0.1", "", true));
+            }
+            other => panic!("expected a submit, got {other:?}"),
+        }
+        dialog.form.set_focus(Focus::Cancel);
+        assert!(matches!(key(&mut dialog, KeyCode::Enter), DialogAction::Cancel));
+        assert!(matches!(key(&mut dialog, KeyCode::Esc), DialogAction::Cancel));
+    }
+
+    #[test]
+    fn focus_cycles_fields_then_buttons() {
+        let mut dialog = AddTargetDialog::default();
+        let mut seen: Vec<Focus> = vec![dialog.form.focus()];
+        for _ in 0..5 {
+            assert!(matches!(key(&mut dialog, KeyCode::Tab), DialogAction::Redraw));
+            seen.push(dialog.form.focus());
+        }
+        assert_eq!(
+            seen,
+            [
+                Focus::Field(FIELD_ADDRS),
+                Focus::Field(FIELD_EXCLS),
+                Focus::Field(FIELD_PAUSED),
+                Focus::Submit,
+                Focus::Cancel,
+                Focus::Field(FIELD_ADDRS),
+            ]
+        );
+    }
+
+    #[test]
+    fn submitted_clears_the_fields_but_keeps_paused() {
+        let mut dialog = dialog_at(Focus::Field(FIELD_PAUSED));
+        key(&mut dialog, KeyCode::Char(' '));
+        dialog.form.set_focus(Focus::Submit);
+        dialog.submitted();
+        assert!(dialog.is_working());
+        assert!(dialog.form.text(FIELD_ADDRS).is_empty());
+        assert!(dialog.form.checked(FIELD_PAUSED));
+        assert_eq!(dialog.form.focus(), Focus::Field(FIELD_ADDRS));
+        dialog.finish(Text::from("done"));
+        assert!(!dialog.is_working());
     }
 
     #[test]
     fn reopen_keeps_in_flight_submission() {
-        let mut state = submit_state();
-        state.feedback = DialogFeedback::Working;
-        state.reopen();
-        // Working survives close + reopen, re-submit stays blocked
-        assert!(state.feedback.is_working());
-        assert!(matches!(enter(&mut state), DialogAction::None));
+        let mut dialog = dialog_at(Focus::Submit);
+        dialog.submitted();
+        dialog.reopen();
+        // working survives close + reopen, re-submit stays blocked
+        assert!(dialog.is_working());
+        dialog.form.set_focus(Focus::Submit);
+        assert!(matches!(key(&mut dialog, KeyCode::Enter), DialogAction::None));
     }
 
     #[test]
     fn reopen_resets_idle_dialog() {
-        let mut state = submit_state();
-        state.feedback = DialogFeedback::Summary(Text::from("done"));
-        state.reopen();
-        assert!(matches!(state.feedback, DialogFeedback::None));
-        assert_eq!(state.active, ActiveField::Addresses);
-        assert!(state.addrs.value().is_empty());
+        let mut dialog = dialog_at(Focus::Submit);
+        dialog.submitted();
+        dialog.finish(Text::from("done"));
+        dialog.form.editor_mut(FIELD_ADDRS).set_text("10.0.0.2");
+        dialog.reopen();
+        assert!(!dialog.is_working());
+        assert_eq!(dialog.form.focus(), Focus::Field(FIELD_ADDRS));
+        assert!(dialog.form.text(FIELD_ADDRS).is_empty());
+    }
+
+    #[test]
+    fn a_refused_submission_shows_why_until_the_next_edit() {
+        let mut dialog = AddTargetDialog::default();
+        dialog.form.set_focus(Focus::Submit);
+        dialog.refuse("nothing to add");
+        assert_eq!(dialog.form.error(), Some("nothing to add"));
+        assert_eq!(dialog.form.focus(), Focus::Field(FIELD_ADDRS));
+        key(&mut dialog, KeyCode::Char('1'));
+        assert_eq!(dialog.form.error(), None);
     }
 
     fn to_lines(text: &Text) -> Vec<String> {

@@ -101,9 +101,9 @@ leaves a `StatsReset` marker as the first event of the new epoch.
    fit (`ui/tui.rs`).
 2. **Event popup** (`E` key): shows the selected target's timeline,
    oldest first, via `events_popup(...)` (`ui/tui.rs`) and the new
-   `PopupContents::Lines` variant (pre-styled lines). Rendering is
-   stateful when the timeline exceeds the popup height, so the existing
-   PageUp/PageDown popup scrolling and scrollbar work unchanged. `E` is
+   `PopupContents::Lines` variant (pre-styled lines). The popup is a
+   scrolling text view, so PageUp/PageDown page a timeline taller than
+   the popup like any other text. `E` is
    pure UI — it reads target data and fills the popup; there is no
    `Command` involved.
 

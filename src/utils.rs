@@ -7,10 +7,6 @@ use futures::stream::{self, StreamExt};
 use hickory_resolver::TokioResolver;
 use itertools::Itertools;
 use miniutils::iptools::parse_ip_or_range;
-use signal_hook::{
-    consts::signal::{SIGINT, SIGQUIT, SIGTERM},
-    iterator::Signals,
-};
 use std::{
     collections::HashSet,
     io::{
@@ -29,44 +25,6 @@ use std::{
 
 static PERMS_STR: [&str; 2] = ["permission", "permitted"];
 const MAX_CONCURRENT_DNS: usize = 16; // concurrent in-flight DNS lookups
-
-/**
-Set up handlers for various termination signals.
-
-Currently we handle:
-  - [SIGINT] - `Ctrl-C`
-  - [SIGTERM] - `kill -15` from shell or systemd etc
-  - [SIGQUIT] - `Ctrl-\`. This normally creates a core dump, but here we just exit cleanly.
-
-`on_signal` is called for every caught signal; the app passes a closure that
-runs the full quit path (flag *and* shutdown token), so sleeping tasks wake
-immediately instead of on some later poll of the flag.
-
-NOTE: some (many? most?) console emulators do not process SIGINT when in raw mode,
-hence Ctrl-C might need to be handled manually in a key event loop instead.
-*/
-pub(crate) fn setup_signal_handler<F>(on_signal: F)
-where
-    F: Fn() + Send + 'static,
-{
-    // Signals to listen for
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGQUIT]).expect(ERR_SIGNALS);
-
-    // Spawn a dedicated thread that listens for signals.
-    std::thread::spawn(move || {
-        for sig in signals.forever() {
-            match sig {
-                SIGINT => eprintln!("{GOT_SIGINT}"),
-                SIGTERM => eprintln!("{GOT_SIGTERM}"),
-                SIGQUIT => eprintln!("{GOT_SIGQUIT}"),
-                _ => {}
-            }
-
-            // Tell the rest of the program to exit.
-            on_signal();
-        }
-    });
-}
 
 /// Nicely handle permission errors when creating raw sockets.
 pub(crate) fn nice_permission_error(err: &Error, ip_ver: usize) -> Box<dyn std::error::Error> {
@@ -479,7 +437,7 @@ pub fn make_histogram_buckets(data: Vec<f64>, bins: usize) -> Vec<HistogramBucke
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logging::MessageBuffer;
+    use crate::logging::{LogLevel, new_buffer};
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -491,7 +449,7 @@ mod tests {
 
     #[test]
     fn excluded_is_only_what_was_removed() {
-        let log = MessageBuffer::default();
+        let log = new_buffer(LogLevel::Critical);
         let targets = strs(&["10.0.0.1", "10.0.0.2", "1.1.1.1"]);
         let exclude = strs(&["10.0.0.0/16"]);
         let (addrs, seen, excluded, failed) = parse_ip_addresses(&targets, Some(&exclude), &log);
@@ -503,7 +461,7 @@ mod tests {
 
     #[test]
     fn excluded_empty_when_nothing_matches() {
-        let log = MessageBuffer::default();
+        let log = new_buffer(LogLevel::Critical);
         let targets = strs(&["1.1.1.1"]);
         let exclude = strs(&["10.0.0.0/24"]);
         let (addrs, _, excluded, _) = parse_ip_addresses(&targets, Some(&exclude), &log);
@@ -513,7 +471,7 @@ mod tests {
 
     #[test]
     fn tokens_are_trimmed() {
-        let log = MessageBuffer::default();
+        let log = new_buffer(LogLevel::Critical);
         // what clap yields for e.g. `--exclude="10.0.0.1, 10.0.0.2,"`
         let targets = strs(&["10.0.0.1", " 10.0.0.2", "10.0.0.3 ", " some.name "]);
         let exclude = strs(&["10.0.0.1", " 10.0.0.2", ""]);

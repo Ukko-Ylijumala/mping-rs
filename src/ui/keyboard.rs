@@ -4,15 +4,16 @@
 
 use crate::{
     pinger,
+    strings::INPUT_NO_ADDRS,
     structs::{AppState, Command, CmdResult},
     ui::{tui::AppLayout, *},
 };
-use tui_input::Input;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use minitui::{Nav, NavOutcome, Scroll, is_ctrl_c, next_event};
 use ratatui::layout::Rect;
 use std::{io::Result, sync::Arc, time::Duration};
 
-const SHIFT_PAGE_ROWS: u16 = 10; // rows to shift on page up/down
+const SHIFT_PAGE_ROWS: isize = 10; // rows to shift on page up/down
 const POLL_WAIT_MS: u64 = 50; // key event poll wait time in milliseconds
 
 /// This key event handler loop is intended to be run in a dedicated thread.
@@ -37,12 +38,14 @@ Crossterm key event polling helper
 - `Ok(bool)` indicating whether a handled key event occurred
 */
 fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Result<bool> {
-    if event::poll(Duration::from_millis(wait_ms))? {
-        let ev: Event = event::read()?;
+    // key releases are skipped, a held key's repeats kept (minitui)
+    if let Some(ev) = next_event(Duration::from_millis(wait_ms))? {
         if let Event::Key(e) = ev {
-            let (input_visible, popup_visible) = {
+            let (input_visible, popup_visible, help_scrolls) = {
                 let lo = tui.layout.read();
-                (lo.input_visible, lo.popup_visible)
+                // the help popup only scrolls where the terminal is too small for all of it
+                let help_scrolls: bool = lo.help_visible && lo.help_scroll.overflows();
+                (lo.input_visible, lo.popup_visible, help_scrolls)
             };
 
             match (e.code, e.modifiers) {
@@ -50,9 +53,16 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                 Global keys: these work over the add-target dialog too. NOTE:
                 terminal in raw mode -> ctrl-c has to be processed manually.
                 */
-                (KeyCode::Char('c'), KeyModifiers::CONTROL) => { app.execute(Command::Quit); },
+                _ if is_ctrl_c(e) => { app.execute(Command::Quit); },
                 (KeyCode::F(1), _) => toggle_help(tui),
                 (KeyCode::F(12), _) => toggle_log_popup(app, tui),
+
+                // Help is the topmost overlay: while it doesn't fit, the list keys scroll it
+                (
+                    KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+                    | KeyCode::Home | KeyCode::End,
+                    KeyModifiers::NONE,
+                ) if help_scrolls => { tui.layout.write().help_scroll.key(e); }
 
                 // The rest goes to the dialog, except paging a popup opened over it
                 (KeyCode::PageUp | KeyCode::PageDown, _) if input_visible && popup_visible => {
@@ -78,41 +88,35 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                 (KeyCode::Down, KeyModifiers::SHIFT) => handle_sort(app, tui, true),
 
                 // Table navigation: up/down
-                (KeyCode::Up, _) => tui.layout.write().tablestate.select_previous(),
-                (KeyCode::Down, _) => tui.layout.write().tablestate.select_next(),
+                (KeyCode::Up, _) => table_nav(app, tui, |nav| nav.by(-1)),
+                (KeyCode::Down, _) => table_nav(app, tui, |nav| nav.by(1)),
 
                 // Table navigation: left/right (columns)
-                (KeyCode::Left, _) => tui.layout.write().tablestate.select_previous_column(),
-                (KeyCode::Right, _) => tui.layout.write().tablestate.select_next_column(),
+                (KeyCode::Left, _) => tui.layout.write().select_previous_column(),
+                (KeyCode::Right, _) => tui.layout.write().select_next_column(),
 
                 // Table navigation: home/end
-                (KeyCode::Home, _) => tui.layout.write().tablestate.select_first(),
-                (KeyCode::End, _) => tui.layout.write().tablestate.select_last(),
+                (KeyCode::Home, _) => table_nav(app, tui, |nav| nav.first()),
+                (KeyCode::End, _) => table_nav(app, tui, |nav| nav.last()),
 
-                // Table navigation: page up/down
+                // Table navigation: page up/down (a page less a row; with shift: 10 rows)
                 // When popup is visible, scroll the popup content instead.
                 (KeyCode::PageUp, m) => {
-                    let mut lo = tui.layout.write();
-                    if lo.popup_visible && m != KeyModifiers::SHIFT {
-                        scroll_popup(tui, &mut lo, false);
+                    if popup_visible && m != KeyModifiers::SHIFT {
+                        scroll_popup(tui, &mut tui.layout.write(), false);
+                    } else if m == KeyModifiers::SHIFT {
+                        table_page(app, tui, |nav| nav.by(-SHIFT_PAGE_ROWS));
                     } else {
-                        let step: u16 = match m {
-                            KeyModifiers::SHIFT => SHIFT_PAGE_ROWS,
-                            _ => (lo.tbl_usable_rows() as u16).saturating_sub(1),
-                        };
-                        lo.tablestate.scroll_up_by(step);
+                        table_page(app, tui, |nav| nav.page_up());
                     }
                 }
                 (KeyCode::PageDown, m) => {
-                    let mut lo = tui.layout.write();
-                    if lo.popup_visible && m != KeyModifiers::SHIFT {
-                        scroll_popup(tui, &mut lo, true);
+                    if popup_visible && m != KeyModifiers::SHIFT {
+                        scroll_popup(tui, &mut tui.layout.write(), true);
+                    } else if m == KeyModifiers::SHIFT {
+                        table_page(app, tui, |nav| nav.by(SHIFT_PAGE_ROWS));
                     } else {
-                        let step: u16 = match m {
-                            KeyModifiers::SHIFT => SHIFT_PAGE_ROWS,
-                            _ => (lo.tbl_usable_rows() as u16).saturating_sub(1),
-                        };
-                        lo.tablestate.scroll_down_by(step);
+                        table_page(app, tui, |nav| nav.page_down());
                     }
                 }
 
@@ -125,8 +129,9 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                     }
                     let mut lo = tui.layout.write();
                     lo.sort_state = None;
-                    lo.tablestate.select(None);
-                    lo.tablestate.select_column(None);
+                    // no selection, and the table scrolled back to the top
+                    lo.cursor.reset();
+                    lo.column = None;
                 }
 
                 /*
@@ -139,7 +144,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Pause/resume the selected target if it's not stopped
                 (KeyCode::Char(' '), _) => {
-                    let selected = tui.layout.read().tablestate.selected();
+                    let selected = tui.layout.read().cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::TogglePause(idx));
                     }
@@ -151,7 +156,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Stop (cancel) the selected target's pinging for good
                 (KeyCode::Char('S'), _) => {
-                    let selected = tui.layout.read().tablestate.selected();
+                    let selected = tui.layout.read().cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::StopTarget(idx));
                     }
@@ -159,7 +164,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Reset the selected target's statistics
                 (KeyCode::Char('R'), _) => {
-                    let selected = tui.layout.read().tablestate.selected();
+                    let selected = tui.layout.read().cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::ResetTgtStats(idx));
                     }
@@ -167,7 +172,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Update information for the selected target
                 (KeyCode::Enter, _) => {
-                    let selected = tui.layout.read().tablestate.selected();
+                    let selected = tui.layout.read().cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::UpdateTgtInfo(idx));
                     }
@@ -176,7 +181,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                 // Show the selected target's event timeline (outages etc.) in a popup.
                 // Pure UI: reads target data and fills the popup, no Command needed.
                 (KeyCode::Char('E'), _) => {
-                    let selected = tui.layout.read().tablestate.selected();
+                    let selected = tui.layout.read().cursor.selected();
                     let info = selected.and_then(|idx| {
                         app.targets
                             .read()
@@ -191,7 +196,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                 // Traceroute to the selected target: start it (no-op if running) and
                 // show it in a popup that re-renders from the live trace state.
                 (KeyCode::Char('T'), _) => {
-                    let selected = tui.layout.read().tablestate.selected();
+                    let selected = tui.layout.read().cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::Traceroute(idx));
                         let tgt = app.targets.read().get(idx).cloned();
@@ -209,8 +214,8 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                             match app.execute(Command::RemoveAllUnreach) {
                                 CmdResult::Count(_) => {
                                     let mut lo = tui.layout.write();
-                                    // clear row selection after removal
-                                    lo.tablestate.select(None);
+                                    // clear row selection after removal (back to the top)
+                                    lo.cursor.reset();
                                     // reset table width since it could be compressed
                                     lo.reset_table_widths();
                                 }
@@ -219,19 +224,15 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                         }
                         // Stop and remove the selected target
                         KeyModifiers::NONE => {
-                            let selected = tui.layout.read().tablestate.selected();
+                            let selected = tui.layout.read().cursor.selected();
                             if let Some(idx) = selected {
                                 app.execute(Command::RemoveTarget(idx));
                                 let len: usize = app.len();
 
-                                // fix row selection after removal
+                                // fix row selection after removal: nothing left ->
+                                // none, the last row removed -> the new last one
                                 let mut lo = tui.layout.write();
-                                if len == 0 {
-                                    lo.tablestate.select(None);
-                                } else if idx >= len {
-                                    // removed the last row -> select the new last one
-                                    lo.tablestate.select(Some(len - 1));
-                                }
+                                lo.cursor.clamp(len);
 
                                 lo.reset_table_widths();
                             }
@@ -300,10 +301,37 @@ fn close_top_overlay(tui: &TuiState) -> bool {
     true
 }
 
-/// Show/hide the help popup.
+/// Show/hide the help popup (it opens scrolled to the top).
 fn toggle_help(tui: &TuiState) {
     let mut lo = tui.layout.write();
     lo.help_visible = !lo.help_visible;
+    lo.help_scroll = Scroll::new();
+}
+
+/**
+One move (`go`) of the target table's row selection: an arrow, Home / End, a
+page. The selection stops at the ends; from no selection, down starts at
+the first row and up at the last.
+
+NOTE: lock-order - the target count is read before `layout` is taken.
+*/
+fn table_nav(app: &AppState, tui: &TuiState, go: impl FnOnce(Nav<'_>) -> NavOutcome) {
+    let len: usize = app.len();
+    go(tui.layout.write().cursor.nav(len));
+}
+
+/**
+As [table_nav], for the paging keys: with no selection they count from the
+first row (a page up lands on it, a page down a page below it), rather than
+a page up jumping to the end of the list.
+*/
+fn table_page(app: &AppState, tui: &TuiState, go: impl FnOnce(Nav<'_>) -> NavOutcome) {
+    let len: usize = app.len();
+    let mut lo = tui.layout.write();
+    if lo.cursor.selected().is_none() && len > 0 {
+        lo.cursor.select(Some(0));
+    }
+    go(lo.cursor.nav(len));
 }
 
 /// Show the log message buffer, or hide whichever text popup is open.
@@ -316,30 +344,19 @@ fn toggle_log_popup(app: &AppState, tui: &TuiState) {
 }
 
 /**
-Scroll the text popup by one page (minus a line of overlap) via the list
-offset. The selection stays `None`, so ratatui honours the offset as-is;
-scrolling by selection instead would land it at the bottom edge and skip
-most of a page on every press after the first.
+Scroll the popup that is open by one page (minus a line of overlap). The log
+popup follows the newest line until it is paged up, and again once it is
+paged back down to the end; the others are plain text views.
 
 NOTE: lock-order - caller holds `layout`, `popup_contents` is taken after
 it, same as render.
 */
 fn scroll_popup(tui: &TuiState, lo: &mut AppLayout, down: bool) {
-    let len: usize = tui.popup_contents.read().len();
-    let rows: usize = lo.popup_usable_rows();
-    let offset: &mut usize = lo.liststate.offset_mut();
-    *offset = popup_page_offset(*offset, rows, len, down);
-}
-
-/// New popup list offset after paging up/down, clamped so the last page stays full.
-fn popup_page_offset(offset: usize, rows: usize, len: usize, down: bool) -> usize {
-    let step: usize = rows.saturating_sub(1).max(1);
-    let max_offset: usize = len.saturating_sub(rows);
-    match down {
-        true => offset.saturating_add(step),
-        false => offset.saturating_sub(step),
-    }
-    .min(max_offset)
+    let key = KeyEvent::from(if down { KeyCode::PageDown } else { KeyCode::PageUp });
+    match &*tui.popup_contents.read() {
+        PopupContents::Buffer(_) => lo.log_scroll.key(key),
+        _ => lo.popup_scroll.key(key),
+    };
 }
 
 /**
@@ -353,7 +370,7 @@ NOTE: lock-order - `layout` is never held while calling [AppState::execute].
 fn handle_sort(app: &Arc<AppState>, tui: &Arc<TuiState>, descending: bool) {
     let (col, current) = {
         let lo = tui.layout.read();
-        (lo.tablestate.selected_column(), lo.sort_state)
+        (lo.column, lo.sort_state)
     };
     let Some(col) = col else { return };
 
@@ -366,7 +383,7 @@ fn handle_sort(app: &Arc<AppState>, tui: &Arc<TuiState>, descending: bool) {
     }
 
     // remember the selected target so the selection can follow it post-sort
-    let selected = tui.layout.read().tablestate.selected();
+    let selected = tui.layout.read().cursor.selected();
     let selected_addr = selected.and_then(|i| app.targets.read().get(i).map(|t| t.addr));
 
     if app.execute(Command::Sort(col, descending)) == CmdResult::Done {
@@ -375,7 +392,7 @@ fn handle_sort(app: &Arc<AppState>, tui: &Arc<TuiState>, descending: bool) {
         let mut lo = tui.layout.write();
         lo.sort_state = Some((col, descending));
         if new_idx.is_some() {
-            lo.tablestate.select(new_idx);
+            lo.cursor.select(new_idx);
         }
     }
 }
@@ -397,26 +414,18 @@ fn handle_input_dialog(app: &Arc<AppState>, tui: &Arc<TuiState>, e: KeyEvent) ->
         DialogAction::Submit { addrs, excls, paused } => {
             let addr_strs = split_dialog_input(&addrs);
             if addr_strs.is_empty() {
-                tui.input_state.write().feedback = DialogFeedback::Error(
-                    "Enter at least one address (IP, range, CIDR or DNS name).".into(),
-                );
+                tui.input_state.write().refuse(INPUT_NO_ADDRS);
                 return Ok(true);
             }
             let excl_strs = split_dialog_input(&excls);
             /*
-            The dialog stays open across submissions. Mark it as Working,
+            The dialog stays open across submissions. Mark it as working,
             clear the input fields so the user can start typing the next
-            batch immediately, and refocus the addresses field. The Working
+            batch immediately, and refocus the addresses field. The working
             state blocks re-submit until the spawned task writes back its
             summary. Paused checkbox state is intentionally preserved.
             */
-            {
-                let mut state = tui.input_state.write();
-                state.feedback = DialogFeedback::Working;
-                state.addrs = Input::default();
-                state.excls = Input::default();
-                state.active = ActiveField::Addresses;
-            }
+            tui.input_state.write().submitted();
 
             let app_clone = app.clone();
             let tui_clone = tui.clone();
@@ -434,7 +443,7 @@ fn handle_input_dialog(app: &Arc<AppState>, tui: &Arc<TuiState>, e: KeyEvent) ->
                 )
                 .await;
                 let summary = format_add_summary(&outcome, paused);
-                tui_clone.input_state.write().feedback = DialogFeedback::Summary(summary);
+                tui_clone.input_state.write().finish(summary);
                 app_clone.key_event.notify_one();
             });
             Ok(true)
@@ -450,36 +459,4 @@ fn split_dialog_input(s: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
-}
-
-/* ===== tests ===== */
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn popup_paging_is_contiguous_and_symmetric() {
-        // 100 lines, 20 visible rows -> pages of 19 with one line of overlap
-        let (rows, len) = (20, 100);
-        let mut off: usize = 0;
-        let mut downs: Vec<usize> = Vec::new();
-        for _ in 0..6 {
-            off = popup_page_offset(off, rows, len, true);
-            downs.push(off);
-        }
-        // no skipped lines, clamped to the last full page
-        assert_eq!(downs, [19, 38, 57, 76, 80, 80]);
-        assert_eq!(popup_page_offset(80, rows, len, false), 61);
-        assert_eq!(popup_page_offset(61, rows, len, false), 42);
-        assert_eq!(popup_page_offset(5, rows, len, false), 0, "saturates");
-    }
-
-    #[test]
-    fn popup_paging_degenerate_sizes() {
-        assert_eq!(popup_page_offset(0, 20, 10, true), 0, "content fits");
-        assert_eq!(popup_page_offset(50, 20, 10, false), 0, "stale offset");
-        assert_eq!(popup_page_offset(0, 1, 5, true), 1, "one-row popup");
-        assert_eq!(popup_page_offset(0, 0, 5, true), 1, "zero-row popup");
-    }
 }

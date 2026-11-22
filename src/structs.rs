@@ -5,7 +5,7 @@
 use crate::{
     asinfo::{AsInfo, lookup_as},
     args::MpConfig,
-    logging::{Logger, MessageBuffer},
+    logging::{LogBuffer, Logger},
     pingdata::{PingStatus, PingTarget, loss_fraction},
     strings::*,
     traceroute::trace_route,
@@ -66,7 +66,7 @@ pub(crate) struct AppState {
     pub internal_tick: Duration,
     pub key_event: Notify,
     pub resolver: Arc<TokioResolver>,
-    pub logger: Arc<MessageBuffer>,
+    pub logger: Arc<LogBuffer>,
     pub distance_stretch_factor: f64,
     pub resolved: RwLock<Resolved>,
     runtime: tokio::runtime::Handle,

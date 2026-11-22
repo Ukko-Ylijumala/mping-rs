@@ -17,10 +17,10 @@ code.
 | [latency-window.md](latency-window.md) | `LatencyWindow`: O(1) amortized rolling stats with monotonic min/max deques, computational-formula variance, all-time min and RFC 3550 smoothed jitter |
 | [tui-rendering.md](tui-rendering.md) | The render loop, `AppLayout` and `maybe_update`, viewport-only formatting, non-shrinking columns, `LazyLock` widget statics |
 | [keyboard-and-commands.md](keyboard-and-commands.md) | Keyboard thread vs Tokio split, the `Command` enum, `AppState::execute`, the `Notify`-driven immediate redraw, and how to add a new command |
-| [signal-and-terminal.md](signal-and-terminal.md) | `TerminalGuard` RAII, panic hook, signal thread for SIGINT/SIGTERM/SIGQUIT, the alt-screen flag, `tput reset` recovery |
+| [signal-and-terminal.md](signal-and-terminal.md) | `TerminalGuard` RAII, panic hook, signal handler for SIGINT/SIGTERM/SIGHUP/SIGQUIT (all minitui's), failed frames, `tput reset` recovery |
 | [target-parsing.md](target-parsing.md) | IP / CIDR / range / DNS parsing pipeline, `collect_targets`, the `Resolved` name↔IP map, exclusion semantics, clamps |
-| [add-target-dialog.md](add-target-dialog.md) | Modal dialog state, `tui-input` integration, focus cycle, async non-blocking submit path |
-| [logging.md](logging.md) | `MessageBuffer` ring, syslog-style levels with `Trace`, level-based stderr gating, alt-screen aware output, F12 popup |
+| [add-target-dialog.md](add-target-dialog.md) | The dialog on minitui's `Form`, what Enter means where, focus cycle, async non-blocking submit path |
+| [logging.md](logging.md) | minitui's `LogBuffer` ring, syslog-style levels with `Trace`, level-based stderr gating, alt-screen aware output, the `Logger` trait, F12 popup |
 | [hopcount.md](hopcount.md) | Raw-ICMP TTL inference, the library function + standalone `hopcount` binary, why `spawn_blocking` and the AI-slop comment |
 | [distance-estimation.md](distance-estimation.md) | RTT-to-distance heuristic, double stretch factor, quantization bands, caveats |
 | [as-lookup.md](as-lookup.md) | Origin AS via Team Cymru DNS TXT queries, answer parsing, multi-origin handling, `QueryResponse::As` |

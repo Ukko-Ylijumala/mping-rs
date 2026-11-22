@@ -9,9 +9,11 @@ pub(crate) mod keyboard;
 pub(crate) mod tui;
 
 pub(crate) use input::*;
-pub(crate) use tui::{PopupContents, TuiState, eprintln_safe, events_popup};
+pub(crate) use tui::{PopupContents, TuiState, events_popup};
 
-pub use tui::TerminalGuard;
+// The terminal guard is minitui's: raw mode + alternate screen, restored on
+// drop, on a failed setup, on a panic and on a signal.
+pub use minitui::TerminalGuard;
 
 use crate::pingdata::{PingTarget, StatsSnapshot};
 

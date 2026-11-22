@@ -50,7 +50,7 @@ Top-level shared fields and their lock granularity:
 | `spawned_tasks` | `AtomicU64` | Stat counter, `inc_spawned_tasks()` increments it on every spawn |
 | `key_event` | `tokio::sync::Notify` | Keyboard thread → render loop immediate-redraw signal |
 | `resolved` | `RwLock<Resolved>` | Name↔IP map, written by `collect_and_spawn`, read by `add_targets` |
-| `logger` | `Arc<MessageBuffer>` | Internally `RwLock<VecDeque<Message>>`; see [logging](logging.md) |
+| `logger` | `Arc<LogBuffer>` | minitui's; internally a `Mutex` around the ring; see [logging](logging.md) |
 | `runtime` | `tokio::runtime::Handle` | Captured during `from_conf`; the keyboard thread spawns through this |
 
 Each `PingTarget` then has its own `RwLock<PingTargetInner>` plus a few
@@ -79,8 +79,8 @@ render path (`render_frame`: `layout` write → `targets` read) and the
 keyboard thread. To keep that cycle-free:
 
 - **Never hold `targets` while acquiring `layout`.** `gather_target_data`
-  snapshots the target Arcs and drops the guard before it reads the
-  viewport (which locks `layout`).
+  snapshots the target Arcs and drops the guard before it asks for the
+  table's window (which locks `layout`).
 - **Never call `AppState::execute` while holding a `layout` guard.** Most
   command variants lock `targets`. The keyboard handlers read the selected
   index into a local first (dropping the guard at the end of the
@@ -111,8 +111,7 @@ equivalent flag.
 ## Counters via atomic
 
 `spawned_tasks` is purely informational (shown in the lower-right status
-area) and uses `Relaxed`. Same for `logger.total` (total messages ever
-pushed) in `MessageBuffer`. Don't tighten these orderings without a reason.
+area) and uses `Relaxed`. Don't tighten these orderings without a reason.
 The one place that uses `SeqCst` is `toggle_perf` (`structs.rs:203`), where
 the stronger ordering doesn't really buy correctness but signals "this is a
 deliberate state flip" — `Relaxed` would have been fine there too.

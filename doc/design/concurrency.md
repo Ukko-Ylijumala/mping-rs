@@ -10,7 +10,7 @@ load-bearing for any change in this area.
 |---|---|---|---|
 | Tokio multi-thread runtime (8 worker threads) | Per-target [`ping_loop`](../../src/pinger.rs)s, all async I/O, hop-count / PMTU / PTR / AS lookups | Hand-built in `main` (`runtime::Builder`, `WORKER_THREADS = 8`), running `run()` via `block_on` | `src/main.rs` |
 | Keyboard event `std::thread` | Polls crossterm events, dispatches `Command`s, wakes the render loop via `Notify` | `thread::spawn(move \|\| key_event_handler(...))` | `src/main.rs:485` |
-| Signal `std::thread` | Listens for SIGINT/SIGTERM/SIGQUIT, flips the quit `AtomicBool` | `std::thread::spawn` inside `setup_signal_handler` | `src/utils.rs:48` |
+| Signal `std::thread` | Listens for SIGINT/SIGTERM/SIGHUP/SIGQUIT, runs the quit path | minitui's `SignalHandler`, installed in `run()` | `src/main.rs` |
 
 The render loop itself runs on the Tokio runtime (it is the body of `main`), but
 it's worth treating as a fourth "logical" actor — see

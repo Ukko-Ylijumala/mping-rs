@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{
-    logging::{LogLevel, MessageBuffer},
+    logging::{self, LogBuffer, LogLevel},
     strings::*,
     structs::{DEFAULT_DETAILED, DEFAULT_HISTSIZE, DEFAULT_PAYLOAD_SIZE, Resolved},
     utils::{collect_targets, parse_float_into_duration},
@@ -40,7 +40,7 @@ static DEFAULT_DETAILED_STR: LazyLock<&'static str> =
     LazyLock::new(|| Box::leak(DEFAULT_DETAILED.to_string().into_boxed_str()));
 
 /// Configuration struct for the program.
-#[derive(Parser, Default, Debug, Clone)]
+#[derive(Parser, Debug, Clone)]
 #[command(name = crate_name!(), version = crate_version!(), author = crate_authors!(), about = crate_description!())]
 pub(crate) struct MpConfig {
     #[arg(value_name = IP_LIST, help = HELP_TARGETS)]
@@ -176,8 +176,8 @@ pub(crate) struct MpConfig {
     #[arg(skip)]
     pub resolver: Option<Arc<TokioResolver>>,
 
-    #[arg(skip)]
-    pub buf: Arc<MessageBuffer>,
+    #[arg(skip = Arc::new(logging::new_buffer(LogLevel::Notice)))]
+    pub buf: Arc<LogBuffer>,
 
     #[arg(skip)]
     pub resolved: Resolved,
@@ -188,9 +188,6 @@ impl MpConfig {
     pub async fn parse() -> Result<MpConfig, ResolveError> {
         let mut config: MpConfig = <MpConfig as Parser>::parse();
         config.ver = crate_version!().to_string();
-        config
-            .buf
-            .push(format!("mping v{} - starting initialization", config.ver));
 
         if config.verbose || config.debug {
             // Adjust stderr logging priority. Debug takes precedence.
@@ -199,9 +196,13 @@ impl MpConfig {
             } else {
                 LogLevel::Info
             };
-            // Have to perform a bit of a dance here due to Arc immutability...
-            Arc::get_mut(&mut config.buf).unwrap().set_stderr_level(lvl);
+            // The echo level is fixed when a buffer is built. Nothing has
+            // been logged yet, so just build it anew.
+            config.buf = Arc::new(logging::new_buffer(lvl));
         }
+        config
+            .buf
+            .info(format!("mping v{} - starting initialization", config.ver));
 
         // clamp DNS timeout between 1 and 10 seconds
         config.dns_timeout = match config.dns_timeout {
@@ -305,7 +306,7 @@ impl MpConfig {
         } else {
             config
                 .buf
-                .push(format!("{INFO_UNIQUE}: {}", config.addrs.len()));
+                .info(format!("{INFO_UNIQUE}: {}", config.addrs.len()));
         }
 
         // clamp interval between 10ms and 10s...
@@ -349,7 +350,7 @@ localhost:53 like glibc does: plain IP targets need no DNS at all, so a broken
 resolver config must not abort startup. The resolver still has to exist since
 PTR / AS lookups use it at runtime.
 */
-fn system_conf_or_fallback(buf: &MessageBuffer) -> (ResolverConfig, ResolverOpts) {
+fn system_conf_or_fallback(buf: &LogBuffer) -> (ResolverConfig, ResolverOpts) {
     match read_system_conf() {
         Ok(sys) => sys,
         Err(e) => {

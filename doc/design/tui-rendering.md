@@ -3,7 +3,9 @@
 The TUI is built on Ratatui + Crossterm. Rendering is driven by the main
 async loop in `src/main.rs` and laid out by `AppLayout` in `src/ui/tui.rs`.
 Two things make this not-completely-naive: a viewport-only data gathering
-pass and a "columns can grow but never shrink" sizing policy.
+pass and a "columns can grow but never shrink" sizing policy. The plumbing
+around it (terminal guard, list cursor, popups, log view, the dialog's
+form) comes from the shared `minitui` crate.
 
 ## The main loop
 
@@ -36,23 +38,25 @@ refresh schedule out into the future.
 The TUI table can contain thousands of rows, but only a few dozen are
 ever visible. `gather_target_data(state, tui, all)` (`main.rs:116-152`)
 exploits this: when `all == false` (the live render path), it formats
-only the rows currently inside the viewport and pads the rest with empty
-`TableRow`s so Ratatui still has a row for every target (scroll position
-and selection indices line up).
+only the rows currently inside the viewport, and the table is then
+rendered from exactly those rows.
 
-The viewport offset is *predicted* (`predict_offset` in `ui/tui.rs`) rather
-than read straight from `TableState`: Ratatui only moves the offset while
-rendering, i.e. after the rows were gathered. The stale value would format
-the wrong slice — a page of blank rows for one frame after PageDown/End, or
-an out-of-bounds slice if targets were removed in between. The prediction
-mirrors Ratatui's `visible_rows` for 1-line rows: clamp to the last row,
-then scroll just enough to keep the selection visible.
+Which rows those are is decided *before* anything is formatted or drawn,
+by the table's `minitui::ListCursor` (`AppLayout::cursor`), which keeps the
+selected row and the scroll offset across frames. `TuiState::window(len)`
+calls `cursor.window(len, rows)`: the selection is clamped to the list
+(targets may have been removed), the offset moved just enough to keep it in
+view, the last page kept full, and the range of rows to show returned.
+(Ratatui's own `TableState` only settles its offset *during* render, i.e.
+after the rows were gathered; this app used to predict that offset by
+mirroring Ratatui's arithmetic, and to pad the list with empty rows so the
+indices lined up.) `render_frame` then builds a throwaway `TableState` per
+frame from `cursor.selected_in_window()` and the selected column
+(`AppLayout::column`, which Shift+↑/↓ sorts by).
 
 `all == true` formats every row. Nothing uses it at the moment: the final
 stdout dump after teardown prints only the rows that were visible in the
-TUI, so it takes the viewport path too and slices the formatted rows out
-using a viewport computed from the gathered `data.len()` (the target list
-could still grow after the snapshot if an add-target job was resolving).
+TUI, which is exactly what the window path gathers.
 
 Formatting itself happens in `format_row` (`main.rs:57`), which takes
 `StatsSnapshot::new_from(&tgt, timeout)` first (one short read lock) and
@@ -107,8 +111,8 @@ have changed. When something does change:
 gathered against the layout's table height. So the layout is also sized
 ahead of time wherever the size is known before a draw: `main` calls
 `update()` with the terminal size right after creating the
-`TerminalGuard` (otherwise the first frame would gather zero visible rows
-and render a blank table until the next refresh), and the keyboard thread
+`TerminalGuard` (otherwise the first frame would gather a window of zero
+rows and render a blank table until the next refresh), and the keyboard thread
 calls it on crossterm's `Event::Resize` and requests an immediate redraw
 (otherwise a resize would sit unrendered until the next scheduled refresh,
 and that frame would format the old viewport).
@@ -160,8 +164,21 @@ The render order at the bottom of `render_frame` is intentional: title,
 procinfo, info_upper, info_lower, status_line, then the popups. Later
 draws overwrite earlier ones, so the help popup, the log popup, and the
 add-target input dialog all land on top of the rest of the frame.
-`render_popups` (`main.rs:396`) handles each modal in priority order and
-draws `Clear` first so the layer beneath doesn't bleed through.
+`render_popups` handles each modal in priority order; each clears the
+cells beneath it so the layer below doesn't bleed through. All three are
+minitui widgets:
+
+- the add-target dialog is a `Form`, sized to its contents and centered in
+  `AppLayout::input` (see [add-target-dialog](add-target-dialog.md));
+- the text popup (event timeline, live traceroute) is a `TextView` and the
+  log popup a `LogView` (see [logging](logging.md)), both in
+  `AppLayout::popup`. They scroll by PageUp / PageDown through a `Scroll` /
+  `LogScroll` kept in the layout, a page less a line at a time with the
+  last page kept full, and say `lines a–b of N` in the bottom border when
+  not everything is in view;
+- help is a `HelpPopup` built once from `HELP_KEYS` (`TuiState::help`): it
+  sizes itself to its text and centers itself in the frame. On a terminal
+  too small for all of it, the list keys scroll it (`AppLayout::help_scroll`).
 
 The scrollbar is drawn directly over the right border of the table area
 (no `b_tbl.inner()`), gaining one extra column of usable width. The
@@ -172,7 +189,8 @@ comment at `main.rs:360-368` explains why we use a throwaway
 ## `TerminalGuard` and signal interplay
 
 Terminal entry / exit is handled by `TerminalGuard` (RAII) and the signal
-thread — see [signal-and-terminal](signal-and-terminal.md).
+handler, and a frame that fails to draw is logged rather than fatal — see
+[signal-and-terminal](signal-and-terminal.md).
 
 ## File map
 
@@ -181,5 +199,5 @@ thread — see [signal-and-terminal](signal-and-terminal.md).
 - `src/main.rs:199-457` — `render_frame` and `render_popups`.
 - `src/main.rs:461-526` — the main loop.
 - `src/ui/tui.rs:111-330` — `AppLayout` and `maybe_update`.
-- `src/ui/tui.rs` (rest) — `TuiState`, `MutableLine`, headers, terminal
-  guard. See related design docs for guard / dialog details.
+- `src/ui/tui.rs` (rest) — `TuiState`, `MutableLine`, headers, popup
+  contents. See related design docs for guard / dialog details.

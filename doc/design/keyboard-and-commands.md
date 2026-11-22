@@ -85,7 +85,7 @@ It is synchronous — anything async-y inside individual handlers happens via
 | ↑ / ↓ | Move row selection |
 | ← / → | Move column selection |
 | Shift+↑ / Shift+↓ | Sort by selected column (asc / desc); same direction again resets to original order |
-| PageUp / PageDown | Scroll one viewport (or scroll popup if visible: by list offset with the selection left at `None`, one line of overlap, clamped to the last full page) |
+| PageUp / PageDown | Move the selection a page less a row (or scroll the popup if one is visible: a page with one line of overlap, clamped to the last full page; the log popup follows its newest line again once paged back to the end) |
 | Shift+PageUp/Down | Scroll 10 rows |
 | Home / End | First / last row |
 | Backspace | Clear table selection and sorting |
@@ -147,7 +147,7 @@ Ctrl-C, F1 and F12 — which work whether or not the add-target dialog is
 open. Next, while the dialog is visible (`input_visible`), PageUp/PageDown
 page a text popup opened over it, and every other key is routed to
 `handle_input_dialog` instead of the rest of the match. That handler
-delegates to `AddTargetDialogState::on_key` and reacts to the returned
+delegates to `AddTargetDialog::on_key` and reacts to the returned
 `DialogAction`. See [add-target-dialog](add-target-dialog.md).
 
 Overlay z-order (bottom to top) is: input dialog, text popup, help.

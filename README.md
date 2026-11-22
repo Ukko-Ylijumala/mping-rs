@@ -7,7 +7,7 @@ mping is a small concurrent multi-pinger TUI app that displays live RTT stats, g
 - Live TUI showing Sent, Recv, Latest, Mean, Min, Max and Status.
 - Uses [`Ratatui`](https://crates.io/crates/ratatui) for display and [`Crossterm`](https://crates.io/crates/crossterm) for low-level terminal control.
 - IPv4 and IPv6 support.
-- Graceful signal handling (see [`setup_signal_handler`](src/utils.rs)).
+- Graceful signal handling (see [signal-and-terminal.md](doc/design/signal-and-terminal.md)).
 - Configurable interval, timeout and ICMP payload size/randomization.
 - Tries to resolve targets which fail to parse as IPs/ranges/CIDRs as DNS names
 - Configurable DNS servers and query timeouts
@@ -40,7 +40,7 @@ for the index. Highlights:
 - [`signal-and-terminal.md`](doc/design/signal-and-terminal.md) — `TerminalGuard`, signal handling, panic hook.
 - [`target-parsing.md`](doc/design/target-parsing.md) — IP / CIDR / range / DNS pipeline.
 - [`add-target-dialog.md`](doc/design/add-target-dialog.md) — runtime add-target modal.
-- [`logging.md`](doc/design/logging.md) — `MessageBuffer` and the F12 log popup.
+- [`logging.md`](doc/design/logging.md) — the log buffer and the F12 log popup.
 - [`hopcount.md`](doc/design/hopcount.md) — ICMP TTL inference (library + standalone binary).
 - [`distance-estimation.md`](doc/design/distance-estimation.md) — RTT-to-distance heuristic.
 - [`as-lookup.md`](doc/design/as-lookup.md) — origin AS lookup via Team Cymru DNS.

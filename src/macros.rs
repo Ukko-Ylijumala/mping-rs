@@ -108,15 +108,20 @@ Stderr printing that avoids corrupting the TUI while in alt screen.
 
 Note: this only gates *your* prints; it cannot stop other crates or
 panics, so those must be handled separately.
+
+Currently without a caller: the log buffer (minitui's) gates its own echo
+the same way. Kept for prints that don't go through the log.
 */
+#[allow(unused_macros)]
 macro_rules! eprintln_nomangle {
     ($($tt:tt)*) => {
-        $crate::ui::eprintln_safe(format_args!($($tt)*))
+        ::minitui::eprintln_safe(format_args!($($tt)*))
     };
 }
 
 pub(crate) use delegate_read;
 pub(crate) use delegate_write;
+#[allow(unused_imports)]
 pub(crate) use eprintln_nomangle;
 
 /* -------------------------------------------------------------------------- */

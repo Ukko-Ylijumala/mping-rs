@@ -97,9 +97,9 @@ AS-name query, which the resolver caches anyway.
 The event timeline popup (`E`) is a snapshot taken at key press. A
 traceroute fills in over many seconds, so its popup must re-render:
 `PopupContents::Trace(Arc<PingTarget>)` holds the target and its
-`to_list` / `to_para` / `len` call `trace_lines()` on every frame while the
-popup is open. Rendering shares the `Lines` arm in `render_popups`
-(stateful list with scrollbar when taller than the popup), and Esc / `q`
+`to_text` / `len` call `trace_lines()` on every frame while the
+popup is open. Rendering shares the text arm in `render_popups`
+(a scrolling `TextView` when taller than the popup), and Esc / `q`
 close it like any popup, dropping the `Arc`.
 
 The `T` key arm in `keyboard.rs` first executes the command (starting a run
