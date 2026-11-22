@@ -25,14 +25,15 @@ use crate::{
     pinger::ping_loop,
     strings::*,
     structs::{AppState, Command, TargetDefaults},
-    ui::{PopupContents, TerminalGuard, TuiState, keyboard::key_event_handler, tui::TableRow},
+    ui::{PopupContents, TerminalGuard, TuiState, keyboard::key_event_handler},
     utils::{human_duration, human_rate, make_histogram_buckets},
 };
 
 use futures::future::join_all;
 use miniutils::{ToDisplay, simple_tabulate, templater};
 use minitui::{
-    DrawErrors, LogView, Signal, SignalHandler, Stamp, TextView, timesince::DateFormat,
+    Column, DrawErrors, GridTable, LogView, Signal, SignalHandler, Stamp, TableRow, TextView,
+    timesince::DateFormat,
 };
 use ratatui::{prelude::*, widgets::*};
 use std::{
@@ -73,7 +74,7 @@ fn make_targets(addrs: &[IpAddr], defaults: &TargetDefaults) -> Vec<PingTarget> 
 }
 
 /// Format a single target's data into a [TableRow]. Separate fn for ease of parallelization.
-fn format_row(tgt: &Arc<PingTarget>, debug: bool, timeout: Duration) -> TableRow {
+fn format_row(tgt: &Arc<PingTarget>, debug: bool, timeout: Duration) -> TableRow<'static> {
     let snap: StatsSnapshot = StatsSnapshot::new_from(tgt, timeout);
     let status: String = match &snap.status {
         PingStatus::Error(e) if debug => e.to_string(),
@@ -81,7 +82,7 @@ fn format_row(tgt: &Arc<PingTarget>, debug: bool, timeout: Duration) -> TableRow
     };
 
     // Do all the (expensive) string formatting after releasing the lock.
-    let mut row: TableRow = TableRow::from_iter([
+    let mut cells: Vec<String> = vec![
         tgt.addr.to_string(),
         snap.sent.to_string(),
         snap.recv.to_string(),
@@ -92,37 +93,27 @@ fn format_row(tgt: &Arc<PingTarget>, debug: bool, timeout: Duration) -> TableRow
         snap.max_str(),
         snap.stdev_str(),
         status,
-    ]);
+    ];
     if debug {
-        row.add_item(snap.latest_seq.to_string());
+        cells.push(snap.latest_seq.to_string());
     }
 
     // Add full-row styling based on statuses
-    if tgt.is_stopped() {
-        row.set_style_all(Style::new().dim().italic().crossed_out());
+    let style: Style = if tgt.is_stopped() {
+        Style::new().dim().italic().crossed_out()
     } else if tgt.is_paused() {
-        row.set_style_all(Style::new().dim().italic());
+        Style::new().dim().italic()
     } else {
         match snap.status {
-            PingStatus::Error(_) => {
-                row.set_style_all(Style::new().on_red());
-            }
-            PingStatus::NotReachable => {
-                row.set_style_all(Style::new().light_red());
-            }
-            PingStatus::Timeout => {
-                row.set_style_all(Style::new().light_magenta());
-            }
-            PingStatus::Lossy => {
-                row.set_style_all(Style::new().light_yellow());
-            }
-            PingStatus::Laggy | PingStatus::Flappy => {
-                row.set_style_all(Style::new().yellow());
-            }
-            _ => {}
+            PingStatus::Error(_) => Style::new().on_red(),
+            PingStatus::NotReachable => Style::new().light_red(),
+            PingStatus::Timeout => Style::new().light_magenta(),
+            PingStatus::Lossy => Style::new().light_yellow(),
+            PingStatus::Laggy | PingStatus::Flappy => Style::new().yellow(),
+            _ => Style::new(),
         }
-    }
-    row
+    };
+    TableRow::new(cells).style(style)
 }
 
 /**
@@ -132,7 +123,7 @@ For large target lists, gathering data for all can be slow, hence
 it makes sense to only gather data for the currently visible targets
 in the TUI table. This function supports both modes via the `all` param.
 */
-fn gather_target_data(state: &AppState, tui: &TuiState, all: bool) -> Vec<TableRow> {
+fn gather_target_data(state: &AppState, tui: &TuiState, all: bool) -> Vec<TableRow<'static>> {
     /*
     Snapshot the Arc handles so the `targets` guard is dropped before any
     other lock is taken. Lock-order invariant: `targets` must never be held
@@ -160,6 +151,7 @@ fn gather_target_data(state: &AppState, tui: &TuiState, all: bool) -> Vec<TableR
 /* -------- Static Ratatui constructs for render_frame() -------- */
 static ST_REV: Style = Style::new().reversed();
 static ST_COL: Style = Style::new().bg(Color::Indexed(240));
+static ST_HDR: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
 static ST_CYAN: Style = Style::new().fg(Color::Cyan);
 static ST_GREEN: Style = Style::new().fg(Color::Green);
 static ST_YELLOW: Style = Style::new().fg(Color::Yellow);
@@ -169,7 +161,6 @@ static BLK_NFO_INNER: Block = Block::new()
     .borders(Borders::TOP)
     .border_type(BorderType::QuadrantOutside)
     .title_alignment(Alignment::Center);
-static SCROLLBAR: Scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
 static BLK_NFO: LazyLock<Block> = LazyLock::new(|| BORDERS.clone().title_top(INFO_INFO));
 static BLK_POPUP: LazyLock<Block> = LazyLock::new(|| {
     BORDERS
@@ -219,9 +210,29 @@ the time of holding the targets lock is minimized to reduce contention.
 `data` holds the rows of the table cursor's window only (see
 [gather_target_data]), so the selected row is found by its place in it.
 */
-fn render_frame(frame: &mut Frame, state: &AppState, tui: &TuiState, data: &[TableRow]) {
+fn render_frame(
+    frame: &mut Frame,
+    state: &AppState,
+    tui: &TuiState,
+    data: Vec<TableRow<'static>>,
+) {
     let layout = &mut tui.layout.write();
-    layout.maybe_update(frame.area(), data);
+    let rows_shown: usize = data.len();
+
+    /*
+    The table goes first: it says how wide it wants to be (its columns as
+    wide as their contents have ever been), and the rest of the layout takes
+    what that leaves. Its title is added once the target count is known.
+    */
+    let w_table = GridTable::new(&tui.columns, data)
+        .gap(layout.tbl_colspacing)
+        .block(BORDERS.clone())
+        .header_style(ST_HDR)
+        .highlight_style(ST_REV)
+        .column_style(ST_COL)
+        .scrollbar(ST_CYAN);
+    let tbl_width: u16 = w_table.measure(&mut layout.grid);
+    layout.maybe_update(frame.area(), tbl_width);
     let tgts = state.targets.read();
     let num_tgts: usize = tgts.len();
     // actively pinged targets, for send rate / bandwidth display (cheap atomics)
@@ -230,6 +241,7 @@ fn render_frame(frame: &mut Frame, state: &AppState, tui: &TuiState, data: &[Tab
         .filter(|t| !t.is_paused() && !t.is_stopped())
         .count();
     let selected = layout
+        .grid
         .cursor
         .selected()
         // Targets can be removed between the gather and this frame, so clamp it here.
@@ -387,9 +399,10 @@ fn render_frame(frame: &mut Frame, state: &AppState, tui: &TuiState, data: &[Tab
     tui.status_line.replace(match state.debug {
         true => templater!(
             INFO_DEBUG,
-            data.len(),
-            &layout.cursor.offset(),
+            rows_shown,
+            &layout.grid.cursor.offset(),
             &layout
+                .grid
                 .cursor
                 .selected()
                 .map_or("none".into(), |i| i.to_string())
@@ -406,47 +419,22 @@ fn render_frame(frame: &mut Frame, state: &AppState, tui: &TuiState, data: &[Tab
             Some((col, desc)) => templater!(
                 INFO_TGTS_SORTED,
                 num_tgts,
-                tui.headers.strings().get(col).copied().unwrap_or(MISSING),
+                tui.columns.get(col).map_or(MISSING, Column::title),
                 if desc { ARROW_DOWN } else { ARROW_UP }
             ),
             None => templater!(INFO_TGTS, num_tgts),
         };
         let b_tbl = BORDERS.clone().title_bottom(Line::from(tbl_title));
-        let w_table = Table::new(
-            data.iter().map(Row::from),
-            &layout.tbl_constraints,
-        )
-        .header((&tui.headers).into())
-        .column_spacing(layout.tbl_colspacing)
-        .block(b_tbl)
-        .row_highlight_style(ST_REV)
-        .column_highlight_style(ST_COL);
-        // throwaway state: the rows are the window's, the selection its place in it
-        let mut tablestate = TableState::default()
-            .with_selected(layout.cursor.selected_in_window())
-            .with_selected_column(layout.column);
-        frame.render_stateful_widget(w_table, layout.table, &mut tablestate);
 
         /*
-        Render scrollbar if we have enough targets. Drawn over the right-side table border
-        since we use `layout.table` and not `b_tbl.inner()` as the area (saves 1 column! :D).
-        The scrollbar state is throwaway since there's no benefit to storing it in the layout:
-        - the setters consume `self`, so we can't reuse the same instance anyway
-        - doesn't support scrolling by N rows, which we need
-        - would introduce more complexity in the keyboard handler
-        - we already have the relevant info in the table cursor
+        The rows are the window's (see `gather_target_data`); the table finds
+        the selected one by its place in it. When the targets don't all fit,
+        it draws a scrollbar over its right-side border (saves 1 column! :D),
+        at the selected row's place in the list.
         */
-        if num_tgts > layout.tbl_usable_rows() {
-            let bar_pos = layout
-                .cursor
-                .selected()
-                .unwrap_or_else(|| layout.cursor.offset());
-            frame.render_stateful_widget(
-                SCROLLBAR.clone().style(ST_CYAN),
-                layout.table,
-                &mut ScrollbarState::new(num_tgts).position(bar_pos),
-            );
-        }
+        let w_table = w_table.windowed(num_tgts).block(b_tbl);
+        let a_table: Rect = layout.table;
+        frame.render_stateful_widget(w_table, a_table, &mut layout.grid);
     }
 
     // Render all components. Order matters for layering; later ones overwrite earlier ones,
@@ -531,7 +519,7 @@ fn draw_frame(
     let data = gather_target_data(app, tui, false);
     let drawn = guard
         .term
-        .draw(|frame: &mut Frame| render_frame(frame, app, tui, &data));
+        .draw(|frame: &mut Frame| render_frame(frame, app, tui, data));
     if let Some(report) = draws.record(drawn)? {
         app.logger.push(report.level(), report.to_string());
     }
@@ -725,7 +713,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Print final stats: the same rows as were visible in the TUI, which is
     // what the gather formats (the table cursor's window).
     let data: Vec<TableRow> = gather_target_data(&app, &tui, false);
-    simple_tabulate(&data, Some(&tui.headers.strings()))
+    let headers: Vec<&str> = tui.columns.iter().map(Column::title).collect();
+    simple_tabulate(data.iter().map(TableRow::cells), Some(&headers))
         .iter()
         .for_each(|line| println!("{line}"));
     Ok(())

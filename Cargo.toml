@@ -36,10 +36,10 @@ features = ["rt-multi-thread", "macros", "time", "parking_lot"]
 version = "4.5"
 features = ["cargo", "derive"]
 
-# TUI plumbing: terminal guard, signal handler, log buffer and view, form, popups, list cursor
+# TUI plumbing: terminal guard, signal handler, log buffer and view, form, popups, the table
 [dependencies.minitui]
 git = "https://github.com/Ukko-Ylijumala/minitui-rs"
-version = "0.1.12"
+version = "0.1.13"
 
 [dependencies.miniutils]
 git = "https://github.com/Ukko-Ylijumala/miniutils-rs"

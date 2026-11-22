@@ -3,9 +3,10 @@
 The TUI is built on Ratatui + Crossterm. Rendering is driven by the main
 async loop in `src/main.rs` and laid out by `AppLayout` in `src/ui/tui.rs`.
 Two things make this not-completely-naive: a viewport-only data gathering
-pass and a "columns can grow but never shrink" sizing policy. The plumbing
-around it (terminal guard, list cursor, popups, log view, the dialog's
-form) comes from the shared `minitui` crate.
+pass and a "columns can grow but never shrink" sizing policy. The table
+itself is minitui's `GridTable`, which was generalised from this app's
+table and keeps both; the plumbing around it (terminal guard, popups, log
+view, the dialog's form) comes from the same shared `minitui` crate.
 
 ## The main loop
 
@@ -36,29 +37,35 @@ refresh schedule out into the future.
 ## `gather_target_data` — viewport-only formatting
 
 The TUI table can contain thousands of rows, but only a few dozen are
-ever visible. `gather_target_data(state, tui, all)` (`main.rs:116-152`)
+ever visible. `gather_target_data(state, tui, all)` (`main.rs:126-150`)
 exploits this: when `all == false` (the live render path), it formats
 only the rows currently inside the viewport, and the table is then
 rendered from exactly those rows.
 
 Which rows those are is decided *before* anything is formatted or drawn,
-by the table's `minitui::ListCursor` (`AppLayout::cursor`), which keeps the
-selected row and the scroll offset across frames. `TuiState::window(len)`
-calls `cursor.window(len, rows)`: the selection is clamped to the list
-(targets may have been removed), the offset moved just enough to keep it in
-view, the last page kept full, and the range of rows to show returned.
-(Ratatui's own `TableState` only settles its offset *during* render, i.e.
-after the rows were gathered; this app used to predict that offset by
-mirroring Ratatui's arithmetic, and to pad the list with empty rows so the
-indices lined up.) `render_frame` then builds a throwaway `TableState` per
-frame from `cursor.selected_in_window()` and the selected column
-(`AppLayout::column`, which Shift+↑/↓ sorts by).
+by the table's state, a `minitui::GridState` (`AppLayout::grid`). Its
+`cursor` (a `ListCursor`) keeps the selected row and the scroll offset
+across frames. `TuiState::window(len)` calls `grid.cursor.window(len, rows)`:
+the selection is clamped to the list (targets may have been removed), the
+offset moved just enough to keep it in view, the last page kept full, and
+the range of rows to show returned. (Ratatui's own `TableState` only
+settles its offset *during* render, i.e. after the rows were gathered; this
+app used to predict that offset by mirroring Ratatui's arithmetic, and to
+pad the list with empty rows so the indices lined up.) `render_frame` hands
+those rows to the `GridTable` as `.windowed(num_tgts)`: it draws them as
+they are, finds the selected row by its place among them, and leaves the
+cursor alone. The state also holds the selected column (`grid.column()`,
+which Shift+↑/↓ sorts by).
+
+A row is a `minitui::TableRow`: a `Line` per column and one style for the
+whole row (dim for a paused target, red for an unreachable one). The style
+covers the gaps between the columns too.
 
 `all == true` formats every row. Nothing uses it at the moment: the final
 stdout dump after teardown prints only the rows that were visible in the
 TUI, which is exactly what the window path gathers.
 
-Formatting itself happens in `format_row` (`main.rs:57`), which takes
+Formatting itself happens in `format_row` (`main.rs:77`), which takes
 `StatsSnapshot::new_from(&tgt, timeout)` first (one short read lock) and
 then does all the string work outside the lock — see the lock-discipline
 note in [shared-state](shared-state.md).
@@ -79,7 +86,7 @@ smoothed RFC 3550 jitter *number* lives in the info text above (see
 
 ## `AppLayout` and `maybe_update`
 
-`AppLayout` (`src/ui/tui.rs:111-331`) owns every `Rect` the renderer
+`AppLayout` (`src/ui/tui.rs:106-294`) owns every `Rect` the renderer
 needs. The layout looks like:
 
 ```text
@@ -100,12 +107,15 @@ needs. The layout looks like:
 Plus three modal areas (`help`, `popup`, `input`) that overlay everything
 else.
 
-`maybe_update(frame_rect, rows)` (`tui.rs:200`) is called once per render.
-It is a no-op when neither the frame area nor the current column widths
-have changed. When something does change:
+The table comes first: `render_frame` builds the `GridTable` from the
+gathered rows and asks it how wide it wants to be (`measure`, column
+spacing and borders included), and the info panes take what that leaves.
+`maybe_update(frame_rect, tbl_width)` (`tui.rs:206`) is then called with
+that width, once per render. It is a no-op when neither the frame area nor
+the table's width has changed. When something does change:
 
 - A frame-size change forces a full `update()` and recomputes every area.
-- A column-width change recomputes the middle and info areas only.
+- A table-width change recomputes the middle and info areas only.
 
 `maybe_update` runs inside `draw`, i.e. *after* the row data has been
 gathered against the layout's table height. So the layout is also sized
@@ -119,14 +129,21 @@ and that frame would format the old viewport).
 
 ### Non-shrinking columns
 
-`update_col_widths` (`tui.rs:308`) takes the max of (header width, every
-visible cell's width, previous constraint). Columns can grow but never
-contract, so a momentarily long value (e.g. an error message) doesn't
-cause the whole layout to twitch back to small the next frame. The user
-can clear it by removing the offending target, and `Delete` /
-`Ctrl-Delete` paths call `reset_table_widths()` explicitly
-(`keyboard.rs:143, 161`) so the table can recompress after bulk
+Every column is a `Width::CONTENT` one (`table_column`, `tui.rs:462`): as
+wide as its header and the widest cell it has ever been given, measured in
+display columns. The `GridState` remembers those widths, so columns can
+grow but never contract, and a momentarily long value (e.g. an error
+message) doesn't cause the whole layout to twitch back to small the next
+frame. The user can clear it by removing the offending target, and
+`Delete` / `Ctrl-Delete` paths call `reset_table_widths()` explicitly
+(`keyboard.rs:219, 236`) so the table can recompress after bulk
 removals.
+
+On a terminal narrower than the table, columns are left out rather than
+squeezed, and the bottom border says how many: the debug-only `Seq` column
+first, then the statistics from the right, the status, and the address
+last (the `PRIO_*` constants in `tui.rs`). The selected column keeps its
+index, so sorting by a hidden column still works.
 
 ## Statics with `LazyLock`
 
@@ -136,8 +153,9 @@ Ratatui widgets are cheap but not free — `Block`, `Paragraph`, and
 (`main.rs:155-197`). Each frame clones the lazy template and customises
 title / data, which avoids rebuilding immutable parts from scratch.
 
-The render path also caches `tui.title` and `tui.headers` (the column
-header row) on `TuiState`, so they're built once at startup.
+The render path also caches `tui.title` and `tui.columns` (the table's
+column definitions, a header each) on `TuiState`, so they're built once at
+startup.
 
 ## The selected-target detail pane
 
@@ -180,11 +198,9 @@ minitui widgets:
   sizes itself to its text and centers itself in the frame. On a terminal
   too small for all of it, the list keys scroll it (`AppLayout::help_scroll`).
 
-The scrollbar is drawn directly over the right border of the table area
-(no `b_tbl.inner()`), gaining one extra column of usable width. The
-comment at `main.rs:360-368` explains why we use a throwaway
-`ScrollbarState` per frame instead of caching one — Ratatui's
-`Scrollbar` setters consume `self`, so caching wouldn't save anything.
+The scrollbar is the `GridTable`'s own: when the targets don't all fit,
+it is drawn directly over the right border of the table area, gaining one
+extra column of usable width, at the selected row's place in the list.
 
 ## `TerminalGuard` and signal interplay
 
@@ -194,10 +210,10 @@ handler, and a frame that fails to draw is logged rather than fatal — see
 
 ## File map
 
-- `src/main.rs:48-152` — `make_targets`, `format_row`, `gather_target_data`.
-- `src/main.rs:154-197` — `LazyLock` static widgets.
-- `src/main.rs:199-457` — `render_frame` and `render_popups`.
+- `src/main.rs:69-150` — `make_targets`, `format_row`, `gather_target_data`.
+- `src/main.rs:152-202` — `LazyLock` static widgets.
+- `src/main.rs:213-500` — `render_frame` and `render_popups`.
 - `src/main.rs:461-526` — the main loop.
-- `src/ui/tui.rs:111-330` — `AppLayout` and `maybe_update`.
-- `src/ui/tui.rs` (rest) — `TuiState`, `MutableLine`, headers, popup
-  contents. See related design docs for guard / dialog details.
+- `src/ui/tui.rs:106-294` — `AppLayout` and `maybe_update`.
+- `src/ui/tui.rs` (rest) — `TuiState`, `MutableLine`, the table's columns,
+  popup contents. See related design docs for guard / dialog details.

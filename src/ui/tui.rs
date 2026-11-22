@@ -11,23 +11,27 @@ use crate::{
     strings::*,
 };
 use miniutils::templater;
-use minitui::{HelpPopup, ListCursor, LogScroll, Scroll};
+use minitui::{Column, GridState, HelpPopup, LogScroll, Scroll, Width};
 use parking_lot::RwLock;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
-    widgets::*,
 };
-use std::{
-    fmt,
-    ops::{Index, Range},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fmt, ops::Range, sync::Arc, time::Duration};
 
 const TBL_WASTED_ROWS: u16 = 3; // borders + header
-const TBL_WASTED_COLS: u16 = 2; // borders
+const TBL_COLSPACING: u16 = 2; // cells between two table columns
+
+/*
+Which table columns give way first when the terminal is narrower than the
+table: the debug-only sequence column, then the statistics from the right.
+The address is the last one left.
+*/
+const PRIO_ADDRESS: u8 = 9;
+const PRIO_STATUS: u8 = 8;
+const PRIO_STATS: u8 = 5;
+const PRIO_DEBUG: u8 = 0;
 
 // Define static constraints here for convenience
 static CON_FILL: Constraint = Constraint::Fill(1);
@@ -126,12 +130,12 @@ pub(crate) struct AppLayout {
     pub input: Rect,
     /// Spacing between table columns
     pub tbl_colspacing: u16,
-    /// Current column width [Constraint]s
-    pub tbl_constraints: Vec<Constraint>,
-    /// Selected row and scroll offset of the target table, kept across frames.
-    pub cursor: ListCursor,
-    /// Selected table column (the one Shift+Up/Down sorts by), if any.
-    pub column: Option<usize>,
+    /**
+    The target table's state, kept across frames: the selected row and the
+    scroll offset (`grid.cursor`), the selected column (the one
+    Shift+Up/Down sorts by) and how wide each column has grown.
+    */
+    pub grid: GridState,
     /// Active table sort: `(column index, descending)`. `None` = original order.
     pub sort_state: Option<(usize, bool)>,
     /// Scroll position of the text popup.
@@ -149,9 +153,9 @@ pub(crate) struct AppLayout {
     info: Rect,
     /// Status line area - not directly accessible, split into left and right
     status: Rect,
-    /// Precomputed visible widths of table headers
-    tbl_hdr_widths: Vec<usize>,
-    /// Current total table width (without spacing)
+    /// Number of table columns
+    tbl_columns: usize,
+    /// Current total table width (column spacing and borders included)
     tbl_width: u16,
 }
 
@@ -165,41 +169,41 @@ impl AppLayout {
         }
     }
 
-    /// Set table header widths.
+    /// Set the number of table columns.
     #[must_use = "builder pattern"]
-    pub fn widths(self, widths: Vec<usize>) -> Self {
+    pub fn columns(self, columns: usize) -> Self {
         Self {
-            tbl_hdr_widths: widths,
+            tbl_columns: columns,
             ..self
         }
     }
 
     /// Select the next table column (rightwards), stopping at the last one.
     pub fn select_next_column(&mut self) {
-        let last: usize = self.tbl_hdr_widths.len().saturating_sub(1);
-        self.column = Some(self.column.map_or(0, |c| (c + 1).min(last)));
+        self.grid.next_column(self.tbl_columns);
     }
 
     /// Select the previous table column (leftwards), stopping at the first one.
     pub fn select_previous_column(&mut self) {
-        let last: usize = self.tbl_hdr_widths.len().saturating_sub(1);
-        self.column = Some(self.column.map_or(last, |c| c.saturating_sub(1)));
+        self.grid.previous_column(self.tbl_columns);
     }
 
-    /// Reset the table widths to initial state (based on header widths).
+    /// Reset the table widths to initial state (based on header widths):
+    /// the next frame's rows decide them anew, and the table area follows.
     pub fn reset_table_widths(&mut self) {
-        (self.tbl_constraints, self.tbl_width) = calc_constraints_and_width(&self.tbl_hdr_widths);
+        self.grid.reset_widths();
+        self.tbl_width = 0;
     }
 
     /**
     Update the layout based on the full frame area (if it has changed),
     and the table size (if needed).
 
-    Updated column [Constraint]s are available afterwards in `tbl_constraints`.
+    `tbl_width` is the width the table wants this frame, column spacing and
+    borders included (`GridTable::measure`). The columns only ever grow, so
+    it does too, until [Self::reset_table_widths].
     */
-    pub fn maybe_update(&mut self, frame: Rect, data: &[TableRow]) {
-        let tbl_width: u16 = self.update_col_widths(data);
-
+    pub fn maybe_update(&mut self, frame: Rect, tbl_width: u16) {
         if frame != self.frame {
             // must recalculate all if frame size has changed
             self.tbl_width = tbl_width;
@@ -240,13 +244,9 @@ impl AppLayout {
     #[inline]
     fn update_middle(&mut self) {
         // split middle into table (fixed, with borders) and info (dynamic) areas
-        let spacing: u16 = self.tbl_colspacing * (self.tbl_hdr_widths.len() as u16 - 1);
         (self.table, self.info) = {
-            let middle = Layout::horizontal([
-                Constraint::Max(self.tbl_width + spacing + TBL_WASTED_COLS), // table + borders
-                CON_FILL,
-            ])
-            .split(self.middle);
+            let middle =
+                Layout::horizontal([Constraint::Max(self.tbl_width), CON_FILL]).split(self.middle);
             (middle[0], middle[1])
         };
     }
@@ -291,46 +291,6 @@ impl AppLayout {
     pub fn tbl_usable_rows(&self) -> usize {
         self.table.height.saturating_sub(TBL_WASTED_ROWS) as usize
     }
-
-    /// Update column widths based on data. Returns total table width without any spacing.
-    pub fn update_col_widths(&mut self, data: &[TableRow]) -> u16 {
-        // Start with header widths as minimums
-        let mut widths: Vec<usize> = self.tbl_hdr_widths.clone();
-
-        for row in data {
-            for (i, item) in row.iter().enumerate() {
-                // Consider existing constraint as minimum (ie. columns can grow but won't shrink)
-                let cur_constr: usize = match self.tbl_constraints.get(i) {
-                    Some(Constraint::Min(n)) => *n as usize,
-                    Some(Constraint::Max(n)) => *n as usize,
-                    Some(Constraint::Length(n)) => *n as usize,
-                    Some(Constraint::Percentage(n)) => *n as usize,
-                    _ => 1,
-                };
-                widths[i] = widths[i].max(item.len().max(cur_constr));
-            }
-        }
-
-        let (constraints, sum_widths) = calc_constraints_and_width(&widths);
-        self.tbl_constraints = constraints;
-        sum_widths
-    }
-}
-
-/* -------------------------------------------------------------------------- */
-
-/// Calculate table column [Constraint]s and total width from given widths.
-#[inline]
-fn calc_constraints_and_width(widths: &[usize]) -> (Vec<Constraint>, u16) {
-    let mut sum_widths: usize = 0;
-    let constraints = widths
-        .iter()
-        .map(|w| {
-            sum_widths += w;
-            Constraint::Length(*w as u16)
-        })
-        .collect();
-    (constraints, sum_widths as u16)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -430,192 +390,6 @@ impl fmt::Display for MutableLine<'_> {
 
 /* -------------------------------------------------------------------------- */
 
-/// Single table item (think: [Cell]) with styling and constraints for Ratatui tables.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct TableItem {
-    txt: String,
-    constr: Constraint,
-    style: Style,
-}
-
-impl TableItem {
-    pub fn new<S: AsRef<str>>(i: S) -> Self {
-        let txt: String = i.as_ref().to_string();
-        Self {
-            constr: Constraint::Length(txt.len() as u16),
-            style: Style::default(),
-            txt,
-        }
-    }
-
-    pub fn bold(mut self) -> Self {
-        self.style = self.style.add_modifier(Modifier::BOLD);
-        self
-    }
-
-    pub fn color(mut self, c: Color) -> Self {
-        self.style = self.style.fg(c);
-        self
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.txt.len()
-    }
-
-    pub fn set_style(&mut self, s: Style) {
-        self.style = s;
-    }
-
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        &self.txt
-    }
-
-    /// Convert to a Ratatui [Cell] with appropriate styling.
-    #[inline]
-    pub fn as_cell(&'_ self) -> Cell<'_> {
-        Cell::from(self.as_str()).style(self.style)
-    }
-}
-
-impl fmt::Display for TableItem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.txt)
-    }
-}
-
-/// Row of [TableItem]s for Ratatui tables. Each item carries its own styling already.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct TableRow {
-    items: Vec<TableItem>,
-}
-
-impl TableRow {
-    /// Create a new empty [TableRow].
-    pub fn new() -> Self {
-        Self { items: Vec::new() }
-    }
-
-    pub fn new_with_capacity(cap: usize) -> Self {
-        Self {
-            items: Vec::with_capacity(cap),
-        }
-    }
-
-    /// Create a row with given number of empty cells.
-    pub fn empty(cells: usize) -> Self {
-        Self {
-            items: vec![TableItem::default(); cells],
-        }
-    }
-
-    /// Create a [TableRow] from an iterator of items that can be converted to strings.
-    pub fn from_iter<I, S>(iter: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        Self {
-            items: iter.into_iter().map(TableItem::new).collect(),
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub fn add_item<I: AsRef<str>>(&mut self, item: I) -> usize {
-        let idx: usize = self.len();
-        self.items.push(TableItem::new(item));
-        idx
-    }
-
-    /// Set the style for a specific item in this row.
-    pub fn set_style(&mut self, idx: usize, style: Style) {
-        if let Some(item) = self.items.get_mut(idx) {
-            item.set_style(style);
-        }
-    }
-
-    /// Set the same style for all items in this row.
-    pub fn set_style_all(&mut self, style: Style) {
-        for item in &mut self.items {
-            item.set_style(style);
-        }
-    }
-
-    /// Set different styles for each item in this row.
-    pub fn set_styles(&mut self, styles: &[Style]) {
-        for (idx, style) in styles.iter().enumerate() {
-            if let Some(item) = self.items.get_mut(idx) {
-                item.set_style(*style);
-            }
-        }
-    }
-
-    /// Get the total visible width of this row including spacing.
-    pub fn width(&self, spacing: u16) -> u16 {
-        let items: usize = self.iter().map(|i| i.len()).sum();
-        let spacing: u16 = spacing * (self.len() as u16 - 1);
-        items as u16 + spacing
-    }
-
-    #[inline]
-    pub fn iter(&'_ self) -> std::slice::Iter<'_, TableItem> {
-        self.items.iter()
-    }
-
-    /// Yield the [Cell]s for all items in this row.
-    pub fn cells(&'_ self) -> impl Iterator<Item = Cell<'_>> {
-        self.iter().map(|i| i.as_cell())
-    }
-
-    /// Get the visible widths of each item in this row.
-    pub fn widths(&self) -> Vec<usize> {
-        self.iter().map(|i| i.len()).collect()
-    }
-
-    pub fn strings(&self) -> Vec<&str> {
-        self.iter().map(|i| i.as_str()).collect()
-    }
-}
-
-impl<'a> IntoIterator for &'a TableRow {
-    type Item = &'a TableItem;
-    type IntoIter = std::slice::Iter<'a, TableItem>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
-    }
-}
-
-impl<'a> From<&'a TableRow> for Row<'a> {
-    fn from(tr: &'a TableRow) -> Self {
-        if tr.is_empty() {
-            // don't use Row::default() as Ratatui apparently skips these entirely
-            return Row::new(Vec::<Cell>::new());
-        }
-        Row::new(tr.cells())
-    }
-}
-
-impl Index<usize> for TableRow {
-    type Output = TableItem;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        &self.items[index]
-    }
-}
-
-/* -------------------------------------------------------------------------- */
-
 /// Contents for popup dialog in the UI.
 #[derive(Debug, Default)]
 pub(crate) enum PopupContents {
@@ -680,12 +454,23 @@ pub(crate) fn events_popup(name: String, events: &[TargetEvent]) -> PopupContent
 
 /* -------------------------------------------------------------------------- */
 
+/**
+One column of the target table: as wide as its header and its contents
+(growing, never shrinking). Not "sortable" in the table's sense: the sort
+keys are our own, and the active sort is named in the table's border.
+*/
+fn table_column(header: &'static str, priority: u8) -> Column<'static> {
+    Column::new(header, Width::CONTENT)
+        .sortable(false)
+        .priority(priority)
+}
+
 /// Text UI (TUI) state for when the application is running in console mode.
 pub(crate) struct TuiState {
     pub layout: RwLock<AppLayout>,
     pub title: Line<'static>,
-    /// Table headers
-    pub headers: TableRow,
+    /// Table columns: a header each, as wide as its contents have ever been
+    pub columns: Vec<Column<'static>>,
     /// UI refresh interval
     pub ui_interval: Duration,
     /// Next scheduled UI refresh time
@@ -712,19 +497,29 @@ impl TuiState {
         let mut title = Line::from(APP_TITLE).centered().bold().red().on_green();
         title.push_span(format!(" v{}", conf.ver));
 
-        // setup header styling and add debug column if needed
-        let mut headers = TableRow::from_iter(HEADERS);
+        // setup table columns and add debug column if needed
+        let mut columns: Vec<Column<'static>> = HEADERS
+            .iter()
+            .enumerate()
+            .map(|(i, hdr)| table_column(hdr, match i {
+                COL_ADDRESS => PRIO_ADDRESS,
+                COL_STATUS => PRIO_STATUS,
+                _ => PRIO_STATS,
+            }))
+            .collect();
         if conf.debug {
-            headers.add_item(HDR_SEQ);
+            columns.push(table_column(HDR_SEQ, PRIO_DEBUG));
         }
 
-        // set up layout with header widths and column spacing
-        let layout: AppLayout = AppLayout::default().widths(headers.widths()).spacing(2);
+        // set up layout with the column count and column spacing
+        let layout: AppLayout = AppLayout::default()
+            .columns(columns.len())
+            .spacing(TBL_COLSPACING);
 
         Self {
             layout: layout.into(),
             title,
-            headers,
+            columns,
             ui_interval: Duration::from_millis(conf.refresh),
             ui_next_refresh: tokio::time::Instant::now().into(),
             status_line: MutableLine::new_from(""),
@@ -735,12 +530,7 @@ impl TuiState {
     }
 
     /// Build the final TUI state.
-    pub fn build(mut self) -> Arc<Self> {
-        self.headers.set_style_all(Style::new().bold().yellow());
-
-        // update layout
-        self.layout.write().reset_table_widths();
-
+    pub fn build(self) -> Arc<Self> {
         self.into()
     }
 
@@ -756,7 +546,7 @@ impl TuiState {
     pub fn window(&self, targets: usize) -> Range<usize> {
         let mut lo = self.layout.write();
         let rows: usize = lo.tbl_usable_rows();
-        lo.cursor.window(targets, rows)
+        lo.grid.cursor.window(targets, rows)
     }
 
     /// Schedule the next UI refresh tick. Clamped to now so that a stall

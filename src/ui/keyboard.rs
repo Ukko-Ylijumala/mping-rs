@@ -130,8 +130,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                     let mut lo = tui.layout.write();
                     lo.sort_state = None;
                     // no selection, and the table scrolled back to the top
-                    lo.cursor.reset();
-                    lo.column = None;
+                    lo.grid.deselect();
                 }
 
                 /*
@@ -144,7 +143,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Pause/resume the selected target if it's not stopped
                 (KeyCode::Char(' '), _) => {
-                    let selected = tui.layout.read().cursor.selected();
+                    let selected = tui.layout.read().grid.cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::TogglePause(idx));
                     }
@@ -156,7 +155,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Stop (cancel) the selected target's pinging for good
                 (KeyCode::Char('S'), _) => {
-                    let selected = tui.layout.read().cursor.selected();
+                    let selected = tui.layout.read().grid.cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::StopTarget(idx));
                     }
@@ -164,7 +163,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Reset the selected target's statistics
                 (KeyCode::Char('R'), _) => {
-                    let selected = tui.layout.read().cursor.selected();
+                    let selected = tui.layout.read().grid.cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::ResetTgtStats(idx));
                     }
@@ -172,7 +171,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
 
                 // Update information for the selected target
                 (KeyCode::Enter, _) => {
-                    let selected = tui.layout.read().cursor.selected();
+                    let selected = tui.layout.read().grid.cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::UpdateTgtInfo(idx));
                     }
@@ -181,7 +180,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                 // Show the selected target's event timeline (outages etc.) in a popup.
                 // Pure UI: reads target data and fills the popup, no Command needed.
                 (KeyCode::Char('E'), _) => {
-                    let selected = tui.layout.read().cursor.selected();
+                    let selected = tui.layout.read().grid.cursor.selected();
                     let info = selected.and_then(|idx| {
                         app.targets
                             .read()
@@ -196,7 +195,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                 // Traceroute to the selected target: start it (no-op if running) and
                 // show it in a popup that re-renders from the live trace state.
                 (KeyCode::Char('T'), _) => {
-                    let selected = tui.layout.read().cursor.selected();
+                    let selected = tui.layout.read().grid.cursor.selected();
                     if let Some(idx) = selected {
                         app.execute(Command::Traceroute(idx));
                         let tgt = app.targets.read().get(idx).cloned();
@@ -215,7 +214,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                                 CmdResult::Count(_) => {
                                     let mut lo = tui.layout.write();
                                     // clear row selection after removal (back to the top)
-                                    lo.cursor.reset();
+                                    lo.grid.cursor.reset();
                                     // reset table width since it could be compressed
                                     lo.reset_table_widths();
                                 }
@@ -224,7 +223,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                         }
                         // Stop and remove the selected target
                         KeyModifiers::NONE => {
-                            let selected = tui.layout.read().cursor.selected();
+                            let selected = tui.layout.read().grid.cursor.selected();
                             if let Some(idx) = selected {
                                 app.execute(Command::RemoveTarget(idx));
                                 let len: usize = app.len();
@@ -232,7 +231,7 @@ fn key_event_poll(wait_ms: u64, app: &Arc<AppState>, tui: &Arc<TuiState>) -> Res
                                 // fix row selection after removal: nothing left ->
                                 // none, the last row removed -> the new last one
                                 let mut lo = tui.layout.write();
-                                lo.cursor.clamp(len);
+                                lo.grid.cursor.clamp(len);
 
                                 lo.reset_table_widths();
                             }
@@ -317,7 +316,7 @@ NOTE: lock-order - the target count is read before `layout` is taken.
 */
 fn table_nav(app: &AppState, tui: &TuiState, go: impl FnOnce(Nav<'_>) -> NavOutcome) {
     let len: usize = app.len();
-    go(tui.layout.write().cursor.nav(len));
+    go(tui.layout.write().grid.cursor.nav(len));
 }
 
 /**
@@ -328,10 +327,10 @@ a page up jumping to the end of the list.
 fn table_page(app: &AppState, tui: &TuiState, go: impl FnOnce(Nav<'_>) -> NavOutcome) {
     let len: usize = app.len();
     let mut lo = tui.layout.write();
-    if lo.cursor.selected().is_none() && len > 0 {
-        lo.cursor.select(Some(0));
+    if lo.grid.cursor.selected().is_none() && len > 0 {
+        lo.grid.cursor.select(Some(0));
     }
-    go(lo.cursor.nav(len));
+    go(lo.grid.cursor.nav(len));
 }
 
 /// Show the log message buffer, or hide whichever text popup is open.
@@ -370,7 +369,7 @@ NOTE: lock-order - `layout` is never held while calling [AppState::execute].
 fn handle_sort(app: &Arc<AppState>, tui: &Arc<TuiState>, descending: bool) {
     let (col, current) = {
         let lo = tui.layout.read();
-        (lo.column, lo.sort_state)
+        (lo.grid.column(), lo.sort_state)
     };
     let Some(col) = col else { return };
 
@@ -383,7 +382,7 @@ fn handle_sort(app: &Arc<AppState>, tui: &Arc<TuiState>, descending: bool) {
     }
 
     // remember the selected target so the selection can follow it post-sort
-    let selected = tui.layout.read().cursor.selected();
+    let selected = tui.layout.read().grid.cursor.selected();
     let selected_addr = selected.and_then(|i| app.targets.read().get(i).map(|t| t.addr));
 
     if app.execute(Command::Sort(col, descending)) == CmdResult::Done {
@@ -392,7 +391,7 @@ fn handle_sort(app: &Arc<AppState>, tui: &Arc<TuiState>, descending: bool) {
         let mut lo = tui.layout.write();
         lo.sort_state = Some((col, descending));
         if new_idx.is_some() {
-            lo.cursor.select(new_idx);
+            lo.grid.cursor.select(new_idx);
         }
     }
 }
