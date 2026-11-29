@@ -6,7 +6,7 @@ use crate::{logging::Logger, strings::*, structs::QueryResponse};
 use futures::stream::{self, StreamExt};
 use hickory_resolver::TokioResolver;
 use itertools::Itertools;
-use miniutils::iptools::parse_ip_or_range;
+use miniutils::{Humanize, iptools::parse_ip_or_range};
 use std::{
     collections::HashSet,
     io::{
@@ -22,9 +22,14 @@ use std::{
     env,
     path::{MAIN_SEPARATOR, PathBuf},
 };
+use timesince::{DurationFormat, Unit};
 
 static PERMS_STR: [&str; 2] = ["permission", "permitted"];
 const MAX_CONCURRENT_DNS: usize = 16; // concurrent in-flight DNS lookups
+/// An outage or a history span: three digits under a minute, down to milliseconds, then two units.
+const SPAN: DurationFormat = DurationFormat::PRECISE.smallest(Unit::Millis);
+/// A byte rate in decimal (SI) units, as network rates are counted.
+const BYTE_RATE: Humanize = Humanize::BYTES_SI.suffix("/s");
 
 /// Nicely handle permission errors when creating raw sockets.
 pub(crate) fn nice_permission_error(err: &Error, ip_ver: usize) -> Box<dyn std::error::Error> {
@@ -341,35 +346,15 @@ where
 
 /* -------------------------------------------------------------------------- */
 
-/// Format a [Duration] compactly: "350ms", "12.3s", "4m05s", "2h07m", "3d11h".
+/// Format a [Duration] compactly: "350ms", "1.23s", "12.3s", "4m05s", "2h07m", "3d11h".
 pub fn human_duration(d: Duration) -> String {
-    let secs_f: f64 = d.as_secs_f64();
-    if secs_f < 1.0 {
-        return format!("{:.0}ms", secs_f * 1e3);
-    } else if secs_f < 100.0 {
-        return format!("{secs_f:.1}s");
-    }
-    let secs: u64 = d.as_secs();
-    let (days, hours, mins) = (secs / 86_400, (secs % 86_400) / 3_600, (secs % 3_600) / 60);
-    if days > 0 {
-        format!("{days}d{hours:02}h")
-    } else if hours > 0 {
-        format!("{hours}h{mins:02}m")
-    } else {
-        format!("{mins}m{:02}s", secs % 60)
-    }
+    SPAN.format(d)
 }
 
-/// Format a byte rate as a human-readable string (B/s, kB/s or MB/s).
+/// Format a byte rate as a human-readable string ("850 B/s", "1.5 kB/s", "2.3 MB/s").
 /// Uses decimal (SI) units, as is the convention for network data rates.
 pub fn human_rate(bytes_per_sec: f64) -> String {
-    if bytes_per_sec >= 1e6 {
-        format!("{:.2} MB/s", bytes_per_sec / 1e6)
-    } else if bytes_per_sec >= 1e3 {
-        format!("{:.1} kB/s", bytes_per_sec / 1e3)
-    } else {
-        format!("{bytes_per_sec:.0} B/s")
-    }
+    BYTE_RATE.format(bytes_per_sec)
 }
 
 /**

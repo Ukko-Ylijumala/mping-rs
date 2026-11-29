@@ -41,13 +41,15 @@ features = ["cargo", "derive"]
 git = "https://github.com/Ukko-Ylijumala/minitui-rs"
 version = "0.1.13"
 
+# 0.3.6: Humanize
 [dependencies.miniutils]
 git = "https://github.com/Ukko-Ylijumala/miniutils-rs"
-version = "0.3.2"
+version = "0.3.6"
 
+# 0.3.5: DateFormat, DurationFormat
 [dependencies.timesince]
 git = "https://github.com/Ukko-Ylijumala/timesince-rs"
-version = "0.3.4"
+version = "0.3.5"
 
 [profile.release]
 opt-level = 3
