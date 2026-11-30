@@ -1,6 +1,6 @@
 [package]
 name = "mping"
-version = "0.3.12"
+version = "0.3.13"
 authors = ["Mikko Tanner <mikko.tanner@gmail.com>"]
 description = "Multi-pinger utility written in Rust"
 readme = "README.md"
