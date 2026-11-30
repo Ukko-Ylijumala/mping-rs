@@ -16,7 +16,7 @@ use crate::{
 };
 use hickory_resolver::{Resolver, name_server::TokioConnectionProvider};
 use itertools::Itertools;
-use miniutils::templater;
+use miniutils::{Capped, templater};
 use parking_lot::RwLock;
 use ratatui::{
     style::Stylize,
@@ -1070,27 +1070,27 @@ impl Default for PacketRecord {
 /* ---------------------------------- */
 
 /// Recent history of sent/received packets for a ping target.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct PacketHistory {
-    capacity: usize,
-    records: VecDeque<PacketRecord>,
+    records: Capped<PacketRecord>,
+}
+
+/// A history that keeps nothing: what [PingTargetInner]'s default holds until `new` sets the real one.
+impl Default for PacketHistory {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl PacketHistory {
     /// Create a new [PacketHistory] with the specified capacity.
     pub fn new(capacity: usize) -> Self {
-        Self {
-            records: VecDeque::with_capacity(capacity),
-            capacity,
-        }
+        Self { records: Capped::with_capacity(capacity) }
     }
 
     /// Add a new [PacketRecord] to the history, evicting the oldest if at capacity.
     pub fn push(&mut self, record: PacketRecord) {
-        if self.records.len() == self.capacity {
-            self.records.pop_front();
-        }
-        self.records.push_back(record);
+        self.records.push(record);
     }
 
     /// Get the number of records in the history.

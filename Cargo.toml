@@ -44,7 +44,7 @@ version = "0.1.13"
 # 0.3.6: Humanize
 [dependencies.miniutils]
 git = "https://github.com/Ukko-Ylijumala/miniutils-rs"
-version = "0.3.6"
+version = "0.3.8"
 
 # 0.3.5: DateFormat, DurationFormat
 [dependencies.timesince]
