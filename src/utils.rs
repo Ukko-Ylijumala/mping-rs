@@ -28,6 +28,9 @@ static PERMS_STR: [&str; 2] = ["permission", "permitted"];
 const MAX_CONCURRENT_DNS: usize = 16; // concurrent in-flight DNS lookups
 /// An outage or a history span: three digits under a minute, down to milliseconds, then two units.
 const SPAN: DurationFormat = DurationFormat::PRECISE.smallest(Unit::Millis);
+/// The layout a typed timeout or interval is read by, and the resolution it is kept at.
+const TYPED: DurationFormat = DurationFormat::COMPACT;
+const MILLISECOND: Duration = Duration::from_millis(1);
 /// A byte rate in decimal (SI) units, as network rates are counted.
 const BYTE_RATE: Humanize = Humanize::BYTES_SI.suffix("/s");
 
@@ -61,17 +64,15 @@ pub(crate) fn nice_permission_error(err: &Error, ip_ver: usize) -> Box<dyn std::
     }
 }
 
-/// Parse a floating point number into a Duration. Result is at least 1 ms —
-/// a sub-millisecond input must not round down to [Duration::ZERO], which
-/// breaks socket read timeouts and tokio interval tickers.
+/**
+Parse a time someone typed for a timeout or an interval: seconds as a
+number (`0.5`), or with units (`500ms`, `1m30`). Rounded to the
+millisecond and at least 1 ms — a sub-millisecond input must not round
+down to [Duration::ZERO], which breaks socket read timeouts and tokio
+interval tickers. Zero itself is refused.
+*/
 pub fn parse_float_into_duration(arg: &str) -> Result<Duration, String> {
-    match arg.parse::<f64>() {
-        Ok(secs) if secs > 0.0 => {
-            let millis = ((secs * 1e3).round() as u64).max(1);
-            Ok(Duration::from_millis(millis))
-        }
-        _ => Err(format!("{ERR_TIMEVAL}: {arg}")),
-    }
+    TYPED.parse_stepped(arg, MILLISECOND).map_err(|e| format!("{ERR_TIMEVAL}: {arg} ({e})"))
 }
 
 /* -------------------------------------------------------------------------- */
